@@ -1720,13 +1720,14 @@ private:
 		m_program.srt_plan_complete = true;
 	}
 
-	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword) const {
+	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword,
+	                    RuntimeValueType type = RuntimeValueType::Any) const {
 		for (uint32_t i = 0; i < descriptor.dword_count; i++) {
 			bad_dword = i;
 			if (descriptor.dwords[i].Resolve().GetType() != Type::U32) {
 				return false;
 			}
-			if (!ValidateRuntimeValue(m_program, descriptor.dwords[i])) {
+			if (!ValidateRuntimeValue(m_program, descriptor.dwords[i], type)) {
 				return false;
 			}
 		}
@@ -4748,6 +4749,15 @@ private:
 			return sampler && (m_program.memory_info[use.user->Flags<MemoryFlags>().index]
 			                       .image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0u;
 		})) return false;
+		// A buffer atomic's selected candidates must obey the same immutability rule as a
+		// branch-selected descriptor word (LowerDescriptorValue): memory reads are fine only
+		// when no global store in the shader can rewrite them.
+		auto finite_type = RuntimeValueType::Any;
+		if (buffer) {
+			finite_type = m_shader_writes ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer;
+			if (GpuSelectedWritesEnabled() && m_shader_writes && !m_address_writes)
+				finite_type = RuntimeValueType::StorageImmutableInteger;
+		}
 		// Normalize synchronized descriptor words to one GPU ordinal.
 		// Build the complete graph before changing IR so an unsupported leaf is transactional.
 		struct Choice {
@@ -4764,7 +4774,7 @@ private:
 			const auto index = static_cast<uint32_t>(choices.size());
 			choices.push_back({descriptor});
 			uint32_t bad = 0;
-			if (ValidateSource(descriptor, bad)) {
+			if (ValidateSource(descriptor, bad, finite_type)) {
 				// Finite inline samplers have literal leaves; live descriptor tables use the
 				// existing direct sampler planning path.
 				if (sampler && !std::ranges::all_of(
@@ -4790,7 +4800,8 @@ private:
 				const auto* selected = descriptor.dwords[word].TryInstruction();
 				if (selected == nullptr || selected->GetOpcode() != op ||
 				    selected->Parent() != branch->Parent()) {
-					if (!ValidateRuntimeValue(m_program, descriptor.dwords[word])) return UINT32_MAX;
+					if (!ValidateRuntimeValue(m_program, descriptor.dwords[word], finite_type))
+						return UINT32_MAX;
 					continue;
 				}
 				if (phi ? selected->NumArgs() != count || selected->NumPhiBlocks() != count
@@ -5510,27 +5521,27 @@ private:
 						    })) return;
 						plan.read_dwords = 4u;
 					}
-                    const bool planned =
-                        atomic ? (TryMakeFiniteDescriptor(*handle, plan) ||
-                                  (FiniteBufferDescriptorsEnabled() &&
-                                   TryMakeFiniteBufferDescriptor(*handle, descriptor, plan)) ||
-                                  (IndirectBufferAccess(inst) &&
-                                   TryMakeIndirectBuffer(*handle, descriptor, plan)))
+					const bool planned =
+					    atomic ? (TryMakeFiniteDescriptor(*handle, plan) ||
+					              (FiniteBufferDescriptorsEnabled() &&
+					               TryMakeFiniteBufferDescriptor(*handle, descriptor, plan)) ||
+					              (IndirectBufferAccess(inst) &&
+					               TryMakeIndirectBuffer(*handle, descriptor, plan)))
 					            : (TryMakeNestedDescriptor(*handle, descriptor, plan) ||
-                                  (sampler && TryMakeFiniteDescriptor(*handle, plan)) ||
-                                  TryMakeTableDescriptor(*handle, descriptor, plan) ||
-                                  (!sampler &&
-                                   (TryMakeFiniteDescriptor(*handle, plan) ||
-                                    TryMakeIndirectBuffer(*handle, descriptor, plan) ||
-                                    TryMakeFiniteBufferDescriptor(*handle, descriptor, plan))));
-                    if (planned) {
-                        for (const auto& previous: m_indirect_descriptors) {
+					              (sampler && TryMakeFiniteDescriptor(*handle, plan)) ||
+					              TryMakeTableDescriptor(*handle, descriptor, plan) ||
+					              (!sampler &&
+					               (TryMakeFiniteDescriptor(*handle, plan) ||
+					                TryMakeIndirectBuffer(*handle, descriptor, plan) ||
+					                TryMakeFiniteBufferDescriptor(*handle, descriptor, plan))));
+					if (planned) {
+					    for (const auto& previous: m_indirect_descriptors) {
 							if (plan.reads[0] != nullptr && previous.reads[0] == plan.reads[0] &&
 							    !EquivalentValue(m_program, previous.key, plan.key))
 								Fail(flags.pc, "shared descriptor read has incompatible keys");
 						}
 						m_indirect_descriptors.push_back(std::move(plan));
-                    }
+					}
 				};
 				if (inst.GetOpcode() == ValueOpcode::ImageSampleRaw) {
 					plan_handle(inst.Arg(1), 4u, memory.sampler * 4u, true,
@@ -5846,17 +5857,18 @@ private:
 			handle = inst.Arg(0).Resolve().TryInstruction();
 			const auto* indirect = handle == nullptr ? nullptr : FindIndirectDescriptor(*handle);
 			const auto  address_write_fallback = [&] {
-                if (m_program.stage != ShaderType::Compute || memory.kind != ResourceKind::Buffer ||
-                    !memory.SupportsIndirectBufferWrite(op) || !DerivesFromMemory(*handle) ||
-                    !CollectUserDataBase(*handle))
-                    return false;
-                // A raw DWORD store or 32-bit integer atomic through a V# the GPU computes from a
-                // base in user data and fields it loads: it writes guest memory by device address,
-                // with the V#'s own bounds checked on the GPU. (Port of TheCruZ's d002d3e2 and
-                // eb965965, KytyPS5 PR #2469 line.)
-                m_program.has_address_writes            = true;
-                m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
-                return true;
+				if (m_program.stage != ShaderType::Compute || memory.kind != ResourceKind::Buffer ||
+				    m_address_writes || !memory.SupportsIndirectBufferWrite(op) ||
+				    !DerivesFromMemory(*handle) || !CollectUserDataBase(*handle))
+					return false;
+				// A raw DWORD store or 32-bit integer atomic through a V# the GPU computes from a
+				// base in user data and fields it loads: it writes guest memory by device address,
+				// with the V#'s own bounds checked on the GPU. (Port of TheCruZ's d002d3e2 and
+				// eb965965, KytyPS5 PR #2469 line.) Only trusted while nothing else in the shader
+				// can rewrite the memory those fields were loaded from.
+				m_program.has_address_writes            = true;
+				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+				return true;
 			};
 			const auto* planned_indirect =
 			    indirect != nullptr && m_sources[indirect->source].indirect_descriptor
