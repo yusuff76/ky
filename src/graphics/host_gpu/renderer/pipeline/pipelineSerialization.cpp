@@ -133,6 +133,8 @@ uint64_t CodegenSwitches() {
 	if (env("KYTY_EXEC_SELECTS")[0] == '0' || env("KYTY_EXEC_SELECT_ELIM")[0] == '0') {
 		switches |= 8u;
 	}
+	// FiniteBufferDescriptorsEnabled (ShaderIR.h).
+	if (ShaderRecompiler::IR::FiniteBufferDescriptorsEnabled()) switches |= uint64_t {1} << 32u;
 	return switches;
 }
 
