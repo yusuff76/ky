@@ -295,6 +295,12 @@ struct kyty_shader_program {
 	}
 };
 
+struct kyty_shader_call_program {
+	std::unique_ptr<kyty_shader_program>                     base; // inputs and options
+	ShaderRecompiler::ShaderSource                           source;
+	std::unordered_map<uint64_t, std::shared_ptr<PlanHolder>> plans; // per link id
+};
+
 // C views of a ShaderInfo's resources (modules: after specialization; plans: as translated).
 void BuildResourceViews(const IR::ShaderInfo& i, std::vector<kyty_shader_buffer_resource>& buffers,
                         std::vector<kyty_shader_image_resource>& images,
@@ -962,6 +968,136 @@ kyty_shader_status kyty_shader_walk_scratch_create(kyty_shader_walk_scratch** ou
 
 void kyty_shader_walk_scratch_release(kyty_shader_walk_scratch* scratch) {
 	delete scratch;
+}
+
+kyty_shader_status kyty_shader_compute_input_info(const kyty_shader_compute_input_fields* f, void* out,
+                                                  uint32_t out_size) {
+	if (f == nullptr || out == nullptr) return KYTY_SHADER_ERROR_INVALID_ARGUMENT;
+	if (f->struct_size < sizeof(*f)) return KYTY_SHADER_ERROR_ABI;
+	if (out_size != sizeof(ShaderComputeInputInfo)) return KYTY_SHADER_ERROR_INPUT_LAYOUT;
+	ShaderComputeInputInfo info {};
+	for (int i = 0; i < 3; i++) {
+		info.threads_num[i]      = f->threads_num[i];
+		info.workgroup_counts[i] = f->workgroup_counts[i];
+		info.group_id[i]         = f->group_id[i] != 0;
+	}
+	info.lds_size_dwords            = f->lds_size_dwords;
+	info.scratch_size_dwords        = f->scratch_size_dwords;
+	info.host_subgroup_size         = f->host_subgroup_size;
+	info.wave_size                  = f->wave_size;
+	info.indirect_args_address      = f->indirect_args_address;
+	info.thread_ids_num             = f->thread_ids_num;
+	info.workgroup_register         = f->workgroup_register;
+	info.async_compute              = f->async_compute != 0;
+	info.float_mode                 = f->float_mode;
+	info.dispatch_thread_dimensions = f->dispatch_thread_dimensions != 0;
+	info.lds_storage                = f->lds_storage != 0;
+	info.tg_size_en                 = f->tg_size_en != 0;
+	info.stage                      = {};
+	std::memcpy(out, &info, sizeof(info));
+	return KYTY_SHADER_OK;
+}
+
+kyty_shader_status kyty_shader_call_program_create(const kyty_shader_translate_input* input,
+                                                   kyty_shader_host_profile profile,
+                                                   kyty_shader_call_program** out, kyty_shader_error* error) {
+	if (input == nullptr || out == nullptr) return Fail(error, KYTY_SHADER_ERROR_INVALID_ARGUMENT, "null argument");
+	if (input->struct_size < sizeof(*input) || profile.struct_size < sizeof(profile)) {
+		return Fail(error, KYTY_SHADER_ERROR_ABI, "struct_size too small");
+	}
+	if (!ValidStage(input->stage) || input->code == nullptr || input->code_dwords == 0 ||
+	    input->input_info == nullptr || (input->wave_size != 32 && input->wave_size != 64) ||
+	    (input->user_data == nullptr && input->user_data_count != 0) ||
+	    (input->static_state == nullptr && input->static_state_count != 0) ||
+	    (input->back_code == nullptr && input->back_code_dwords != 0)) {
+		return Fail(error, KYTY_SHADER_ERROR_INVALID_ARGUMENT, "invalid translate input");
+	}
+	const auto stage = static_cast<ShaderType>(input->stage);
+	if (input->input_info_size != InputInfoSize(stage)) {
+		return Fail(error, KYTY_SHADER_ERROR_INPUT_LAYOUT, "input info size");
+	}
+	auto cp  = std::make_unique<kyty_shader_call_program>();
+	cp->base = std::make_unique<kyty_shader_program>();
+	auto& p  = *cp->base;
+	p.stage  = stage;
+	p.code.assign(input->code, input->code + input->code_dwords);
+	if (input->back_code != nullptr) p.back_code.assign(input->back_code, input->back_code + input->back_code_dwords);
+	if (input->user_data != nullptr) p.user_data.assign(input->user_data, input->user_data + input->user_data_count);
+	if (input->static_state != nullptr) {
+		p.static_state.assign(input->static_state, input->static_state + input->static_state_count);
+	}
+	p.user_data_base = input->user_data_base;
+	p.wave_size      = input->wave_size;
+	p.hash           = input->shader_hash;
+	void* info = stage == ShaderType::Pixel     ? static_cast<void*>(&p.pixel)
+	             : stage == ShaderType::Compute ? static_cast<void*>(&p.compute)
+	                                            : static_cast<void*>(&p.vertex);
+	std::memcpy(info, input->input_info, input->input_info_size);
+	p.profile = ToProfile(profile);
+	auto* raw = cp.get();
+	bool  has_calls = false, supported = true;
+	const auto status = Guarded(error, [&]() -> kyty_shader_status {
+		const auto options = raw->base->Options(&raw->base->profile);
+		raw->source        = ShaderRecompiler::PrepareShaderSource(raw->base->code, options);
+		has_calls          = raw->source.decoded.has_swap_pc && !raw->source.calls.empty();
+		supported          = raw->source.unsupported_call_pc == UINT32_MAX;
+		return KYTY_SHADER_OK;
+	});
+	if (status != KYTY_SHADER_OK) return status;
+	if (!has_calls) return Fail(error, KYTY_SHADER_ERROR_UNSUPPORTED, "program has no GPU-selected calls");
+	if (!supported) return Fail(error, KYTY_SHADER_ERROR_UNSUPPORTED, "unsupported callable target");
+	*out = cp.release();
+	return KYTY_SHADER_OK;
+}
+
+void kyty_shader_call_program_release(kyty_shader_call_program* program) {
+	delete program;
+}
+
+kyty_shader_status kyty_shader_call_program_link(kyty_shader_call_program* program,
+                                                 const kyty_shader_walk_input* input,
+                                                 kyty_shader_plan** plan_out, uint64_t* link_id,
+                                                 const uint32_t** function_code,
+                                                 uint32_t* function_code_dwords, kyty_shader_error* error) {
+	if (program == nullptr || input == nullptr || plan_out == nullptr) {
+		return Fail(error, KYTY_SHADER_ERROR_INVALID_ARGUMENT, "null argument");
+	}
+	if (input->struct_size < sizeof(*input)) return Fail(error, KYTY_SHADER_ERROR_ABI, "struct_size too small");
+	const WalkMemory memory {input->memory_user, input->read_memory,
+	                         (input->flags & KYTY_SHADER_WALK_DIRECT_TABLE_READS) != 0};
+	IR::SrtRuntime runtime;
+	runtime.user_data                  = {input->user_data, input->user_data_count};
+	runtime.shader_base                = input->shader_base;
+	runtime.userdata                   = const_cast<WalkMemory*>(&memory);
+	runtime.read_specialization_memory = ReadWalkMemory;
+	if (input->workgroup_counts != nullptr) runtime.workgroup_counts = {input->workgroup_counts, 3};
+	runtime.indirect_args_address = input->indirect_args_address;
+	const auto* previous_memory   = t_walk_memory;
+	t_walk_memory                 = &memory;
+	std::shared_ptr<PlanHolder> plan;
+	const auto status = Guarded(error, [&]() -> kyty_shader_status {
+		ShaderRecompiler::RefreshShaderSource(program->source, runtime);
+		const auto link = program->source.revision;
+		auto       found = program->plans.find(link);
+		if (found == program->plans.end()) {
+			const auto options  = program->base->Options(&program->base->profile);
+			auto       result   = ShaderRecompiler::TranslateProgram(program->source.linked->decoded, options);
+			result.program.source_reads = program->source.reads;
+			found = program->plans.emplace(link, NewPlanHolder(IR::ExtractResourcePlan(result.program))).first;
+		}
+		found->second->plan.source_reads = program->source.reads;
+		plan = found->second;
+		return KYTY_SHADER_OK;
+	});
+	t_walk_memory = previous_memory;
+	if (status != KYTY_SHADER_OK) return status;
+	*plan_out = new kyty_shader_plan {plan};
+	if (link_id != nullptr) *link_id = program->source.revision;
+	const auto& linked = program->source.linked->code;
+	const auto  skip   = std::min(linked.size(), program->source.code.size());
+	if (function_code != nullptr) *function_code = linked.size() > skip ? linked.data() + skip : nullptr;
+	if (function_code_dwords != nullptr) *function_code_dwords = static_cast<uint32_t>(linked.size() - skip);
+	return KYTY_SHADER_OK;
 }
 
 kyty_shader_status kyty_shader_walk(const kyty_shader_plan* plan, const kyty_shader_walk_input* input,

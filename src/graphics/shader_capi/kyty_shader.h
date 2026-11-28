@@ -290,6 +290,33 @@ KYTY_SHADER_API void kyty_shader_program_release(kyty_shader_program* program);
 KYTY_SHADER_API kyty_shader_status kyty_shader_program_get_plan(const kyty_shader_program* program,
                                                                 kyty_shader_plan** out);
 
+/* ABI 1.1: the ShaderComputeInputInfo a dispatch's program is translated with, from its fields
+ * (what the emulator's PrepareProgram(ComputeShaderInfo) and the dispatch fill in). Writes this
+ * build's struct bytes (stage member zeroed) to out; out_size must equal
+ * kyty_shader_version_info.compute_input_info_size. */
+typedef struct kyty_shader_compute_input_fields {
+	uint32_t struct_size;
+	uint32_t threads_num[3];
+	uint32_t lds_size_dwords;
+	uint32_t scratch_size_dwords;
+	uint32_t host_subgroup_size;
+	uint32_t wave_size;
+	uint32_t workgroup_counts[3];
+	uint32_t reserved0;
+	uint64_t indirect_args_address;
+	int32_t  thread_ids_num;
+	int32_t  workgroup_register;
+	uint8_t  async_compute;
+	uint8_t  float_mode;
+	uint8_t  group_id[3];
+	uint8_t  dispatch_thread_dimensions;
+	uint8_t  lds_storage;
+	uint8_t  tg_size_en;
+} kyty_shader_compute_input_fields;
+KYTY_SHADER_API kyty_shader_status kyty_shader_compute_input_info(const kyty_shader_compute_input_fields* fields,
+                                                                  void* out, uint32_t out_size);
+
+
 /* ------------------------------------------------------------------------------------------- */
 /* Resource plan                                                                               */
 
@@ -496,6 +523,31 @@ KYTY_SHADER_API kyty_shader_status kyty_shader_walk(const kyty_shader_plan* plan
                                                     kyty_shader_walk_scratch* scratch,
                                                     kyty_shader_walk_output* out,
                                                     kyty_shader_error* error);
+
+/* ABI 1.1: programs with GPU-selected call targets (S_SWAPPC to addresses the SRT walk yields),
+ * which the emulator translates per callee set at draw time and never stores
+ * (ShaderRecompiler::PrepareShaderSource / RefreshShaderSource). A call program keeps the
+ * source and one plan per callee set (link). */
+typedef struct kyty_shader_call_program kyty_shader_call_program;
+/* Prepares the source. KYTY_SHADER_ERROR_UNSUPPORTED when the code has no call or an
+ * unsupported one. Reads only the given buffers. */
+KYTY_SHADER_API kyty_shader_status kyty_shader_call_program_create(const kyty_shader_translate_input* input,
+                                                                   kyty_shader_host_profile profile,
+                                                                   kyty_shader_call_program** out,
+                                                                   kyty_shader_error* error);
+/* Resolves the call targets for this draw's inputs (walk input: user data, shader base,
+ * read_memory for the callee code; the x86 walker reads the SRT like kyty_shader_walk) and
+ * returns the plan of that callee set (translated on first use, shared afterwards: release
+ * *plan_out), the link id and the linked function code (valid until the next link call), which
+ * kyty_shader_module_id takes. Not thread-safe per call program. */
+KYTY_SHADER_API kyty_shader_status kyty_shader_call_program_link(kyty_shader_call_program* program,
+                                                                 const kyty_shader_walk_input* input,
+                                                                 kyty_shader_plan** plan_out,
+                                                                 uint64_t* link_id,
+                                                                 const uint32_t** function_code,
+                                                                 uint32_t* function_code_dwords,
+                                                                 kyty_shader_error* error);
+KYTY_SHADER_API void kyty_shader_call_program_release(kyty_shader_call_program* program);
 
 /* Process-global walker guard (IR::SetSrtWalkerGuard + mode). counts: one uint16 per 4 KiB page
  * slot (slot = (address >> 12) & (slot_count - 1)), slot_count must be 1 << 20; nonzero = the
