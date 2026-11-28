@@ -43,6 +43,7 @@ enum class Category : uint8_t {
 	IndirectPrepass, // Indirect-argument guards and the mesh-indirect (INDLDS) prepass.
 	FaultTracking,   // GPU write-fault bitmap processing.
 	Upscaler,        // PSSR/FSR passes.
+	ProbeTop,        // KYTY_GPU_TIMING_PROBE_TOP: top-of-pipe stamp before a probed draw.
 	Count
 };
 
@@ -76,6 +77,10 @@ inline void Mark(vk::CommandBuffer command, Category category, uint64_t hash = 0
 		Detail::MarkSlow(command, category, hash);
 	}
 }
+
+// KYTY_GPU_TIMING_PROBE_TOP: a top-of-pipe timestamp (written when the command processor gets
+// here, not when earlier work is done) that opens a "probe_top" region; the next mark closes it.
+void MarkTop(vk::CommandBuffer command, uint64_t hash);
 
 // Marks `category` now and EmuOther when it goes out of scope.
 class Region {

@@ -36,7 +36,7 @@ constexpr size_t   MaxChunks    = 1024;  // Query pools at most (~128 KiB each f
 
 constexpr std::array<const char*, static_cast<size_t>(Category::Count)> CategoryNames {
     "emu_other", "guest_draw", "guest_disp", "readback", "upload",     "detile",
-    "img_copy",  "clear",      "raytrace",   "ind_prepass", "fault_track", "upscaler"};
+    "img_copy",  "clear",      "raytrace",   "ind_prepass", "fault_track", "upscaler", "probe_top"};
 constexpr std::array<const char*, static_cast<size_t>(BufferKind::Count)> KindNames {"main", "detached",
                                                                                      "copyq"};
 
@@ -627,6 +627,19 @@ void Detail::MarkSlow(vk::CommandBuffer command, Category category, uint64_t has
 	command.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, chunk->pool, chunk->used);
 	chunk->used++;
 	chunk->ops_list.push_back({hash, category});
+}
+
+void MarkTop(vk::CommandBuffer command, uint64_t hash) {
+	if (!Detail::g_ops.load(std::memory_order_relaxed)) {
+		return;
+	}
+	auto* chunk = Lookup(command);
+	if (chunk == nullptr || chunk->used + 1 >= chunk->capacity) {
+		return;
+	}
+	command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, chunk->pool, chunk->used);
+	chunk->used++;
+	chunk->ops_list.push_back({hash, Category::ProbeTop});
 }
 
 void EndBuffer(vk::CommandBuffer command) {

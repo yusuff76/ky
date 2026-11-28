@@ -1377,6 +1377,28 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
+// KYTY_GPU_TIMING_PROBE=<pixel shader hash, hex> (diagnostic, with KYTY_GPU_TIMING=1): logs the
+// draws of that program ("[gpu-probe]": counts, indirect records as the CPU sees them at
+// recording time, targets, viewport/scissor); KYTY_GPU_TIMING_PROBE_TOP=1 also writes a
+// top-of-pipe timestamp right before each such draw (GpuTiming::MarkTop).
+static uint64_t GpuTimingProbeHash() {
+	static const uint64_t hash = [] {
+		const char* value = std::getenv("KYTY_GPU_TIMING_PROBE");
+		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+	}();
+	return hash;
+}
+
+static bool GpuTimingProbeTop() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GPU_TIMING_PROBE_TOP");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+static std::atomic<uint32_t> g_gpu_probe_count {0};
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1515,6 +1537,31 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			args_buffer = buffer_cache.ObtainBuffer(emit.indirect.address, size, false);
 		}
 		EXIT_IF((args_buffer.second & 3u) != 0);
+	}
+	// KYTY_GPU_TIMING_PROBE: the first indirect record and the count as the CPU sees them now
+	// (only from memory the GPU has not written: reading such pages could fault into a readback).
+	const uint64_t probe_ps_hash =
+	    state.ps_active && state.ps_input_info.stage.module != nullptr
+	        ? state.ps_input_info.stage.module->info.shader_hash : 0;
+	const bool probe = GpuTimingProbeHash() != 0 && probe_ps_hash == GpuTimingProbeHash();
+	std::array<uint32_t, 5> probe_args {};
+	int                     probe_args_state = 0; // 0 none, 1 read, 2 GPU-written
+	uint32_t                probe_count      = UINT32_MAX;
+	if (probe && emit.indirect.address != 0) {
+		auto&      cache = m_context.GetBufferCache();
+		const auto bytes = draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+		                                : sizeof(vk::DrawIndirectCommand);
+		if (cache.IsRegionGpuModified(emit.indirect.address, bytes)) {
+			probe_args_state = 2;
+		} else {
+			std::memcpy(probe_args.data(), reinterpret_cast<const void*>(emit.indirect.address), bytes);
+			probe_args_state = 1;
+		}
+		if (emit.indirect.count_address != 0 &&
+		    !cache.IsRegionGpuModified(emit.indirect.count_address, sizeof(uint32_t))) {
+			std::memcpy(&probe_count, reinterpret_cast<const void*>(emit.indirect.count_address),
+			            sizeof(uint32_t));
+		}
 	}
 	vk::PipelineStageFlags shader_write_stages = {};
 	for (const auto& stage: vertex_stages) {
@@ -1760,6 +1807,45 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			LOGF("%s\n", text.c_str());
 		}
 	}
+	if (probe) {
+		const auto n = g_gpu_probe_count.fetch_add(1, std::memory_order_relaxed);
+		if (n < 40 || n % 25 == 0) {
+			const auto& regs = buffer.GetRegisters();
+			const auto& vp0  = regs.GetScreenViewport().viewports[0];
+			const auto& bc   = regs.GetBlendControl(0);
+			std::string targets;
+			for (uint32_t i = 0; i < m_targets.color_count; i++) {
+				const auto& c = m_targets.colors[i];
+				const auto  e = c.Extent();
+				targets += fmt::format(" c{}={}x{}(img {}x{}x{} mip{} layer{} samples{})", i, e.width,
+				                       e.height, c.desc.info.extent.width, c.desc.info.extent.height,
+				                       c.desc.info.extent.depth, c.guest_mip_level,
+				                       c.guest_array_layer, c.desc.info.samples);
+			}
+			if (m_targets.depth.image_id) {
+				targets += fmt::format(" depth={}x{}", m_targets.depth.desc.info.extent.width,
+				                       m_targets.depth.desc.info.extent.height);
+			}
+			LOGF("[gpu-probe] #%u f=%" PRIu64 " ps=0x%016" PRIx64 " vs=0x%016" PRIx64
+			     " indexed=%d index_count=%u instance_count=%u indirect=0x%" PRIx64
+			     " max_count=%u stride=%u count_addr=0x%" PRIx64 " cpu_count=%u args_%s=[%u %u %u %u %u]"
+			     " mesh=%d/%d/%d prim=%u render=%ux%ux%u colors=%u%s feedback=0x%x"
+			     " viewport=(%.1f,%.1f %.1fx%.1f) blend0=%d src=%u dst=%u split=%d\n",
+			     n, m_context.GetGpu().GetFrameNum(), ps_hash, vs_hash, draw.indexed ? 1 : 0,
+			     draw.index_count, draw.instance_count, emit.indirect.address, emit.indirect.count,
+			     emit.indirect.stride, emit.indirect.count_address, probe_count,
+			     probe_args_state == 0 ? "none" : probe_args_state == 1 ? "cpu" : "gpuwritten",
+			     probe_args[0], probe_args[1], probe_args[2], probe_args[3], probe_args[4],
+			     mesh_task ? 1 : 0, mesh_prepass ? 1 : 0, mesh_active ? 1 : 0,
+			     static_cast<uint32_t>(ucfg.GetPrimType()), rendering.width, rendering.height,
+			     rendering.num_layers, m_targets.color_count, targets.c_str(),
+			     static_cast<uint32_t>(static_cast<vk::ImageAspectFlags::MaskType>(feedback_aspects)),
+			     vp0.xoffset - vp0.xscale, vp0.yoffset - vp0.yscale, vp0.xscale * 2.0f,
+			     vp0.yscale * 2.0f, bc.enable ? 1 : 0, bc.color_srcblend, bc.color_destblend,
+			     pipeline.pipeline ? 0 : 1);
+		}
+	}
+	const bool probe_top = probe && GpuTimingProbeTop();
 	auto* const    graphics = &m_context.GetGraphics();
 	const auto record = [=, &occlusion_queries, primitive = ucfg.GetPrimType(),
 	                     push_layout = pipeline.pipeline_layout, push_stages = pipeline.push_stages,
@@ -1771,6 +1857,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                     count_offset = count_buffer.second](vk::CommandBuffer command,
 	                                                        vk::Pipeline      handle) {
 		command.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+		if (probe_top) {
+			GpuTiming::MarkTop(command, ps_hash);
+		}
 		const GpuTiming::Region timing(command, GpuTiming::Category::GuestDraw,
 		                               ps_hash != 0 ? ps_hash : vs_hash);
 		const auto crumb = GpuBreadcrumbs::Begin(*graphics, command, 'D', vs_hash, ps_hash);
