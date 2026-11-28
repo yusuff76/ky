@@ -15,5 +15,5 @@ cd runtime
 set "KYTY_SAVE_DIR=%CD%\saves"
 set "KYTY_FRAME_COST=1"
 set "KYTY_GPU_BREADCRUMBS=1"
-"..\build\kyty_emulator.exe" --game "..\game" --amd-cpu --redzone --no-splash --gpu 2 >"..\logs\game.txt" 2>&1
+call "..\RunLimited.cmd" "..\build\kyty_emulator.exe" --game "..\game" --amd-cpu --redzone --no-splash --gpu 2 --precompile-threads 12 >"..\logs\game.txt" 2>&1
 exit /b %errorlevel%
