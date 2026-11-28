@@ -273,6 +273,17 @@ struct ImageResource {
 	return enabled;
 }
 
+// KYTY_GPU_SELECTED_WRITES=1: allow 32-bit buffer atomics and raw indexed stores to follow
+// finite or GPU-keyed buffer descriptors. Read once; part of the generated code, so A/B runs need
+// separate shader caches.
+[[nodiscard]] inline bool GpuSelectedWritesEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GPU_SELECTED_WRITES");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
 // "Image atomic operations are supported only on 32- and 64-bit-per pixel surfaces ... Atomic
 // operations treat the element as a single component of 32- or 64-bits" (RDNA ISA, Image
 // Instructions). The opcode types the operation, so any single-component 32-bit T# (64-bit for

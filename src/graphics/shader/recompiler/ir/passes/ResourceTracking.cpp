@@ -1400,9 +1400,11 @@ private:
 			return cached->second;
 		}
 		const auto [branch, true_arg] = BranchOfPhi(*inst);
-		if (branch == nullptr ||
-		    !ValidateRuntimeValue(m_program, branch->condition, m_shader_writes
-		        ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer) ||
+		auto branch_type =
+		    m_shader_writes ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer;
+		if (GpuSelectedWritesEnabled() && m_shader_writes && !m_address_writes)
+			branch_type = RuntimeValueType::StorageImmutableInteger;
+		if (branch == nullptr || !ValidateRuntimeValue(m_program, branch->condition, branch_type) ||
 		    !ValidateRuntimeValue(m_program, inst->Arg(0)) ||
 		    !ValidateRuntimeValue(m_program, inst->Arg(1))) {
 			return value;
@@ -3704,10 +3706,13 @@ private:
 	bool IndirectBufferAccess(const Inst& inst) const {
 		const auto opcode = inst.GetOpcode();
 		const bool extended = IndirectFormattedStoresEnabled();
-		if (opcode != ValueOpcode::StoreBufferU32 && opcode != ValueOpcode::StoreBufferU32x2 &&
-		    opcode != ValueOpcode::StoreBufferU8 && opcode != ValueOpcode::StoreBufferU32x4 &&
-		    opcode != ValueOpcode::LoadBufferU32x2 && opcode != ValueOpcode::LoadBufferU32x3 &&
-		    opcode != ValueOpcode::LoadBufferU32x4 &&
+		const bool atomic =
+		    GpuSelectedWritesEnabled() &&
+		    (opcode == ValueOpcode::BufferAtomicIAdd32 || opcode == ValueOpcode::BufferAtomicOr32);
+		if (!atomic && opcode != ValueOpcode::StoreBufferU32 &&
+		    opcode != ValueOpcode::StoreBufferU32x2 && opcode != ValueOpcode::StoreBufferU8 &&
+		    opcode != ValueOpcode::StoreBufferU32x4 && opcode != ValueOpcode::LoadBufferU32x2 &&
+		    opcode != ValueOpcode::LoadBufferU32x3 && opcode != ValueOpcode::LoadBufferU32x4 &&
 		    !(extended && opcode == ValueOpcode::StoreBufferU32x3))
 			return false;
 		const auto index = inst.Flags<MemoryFlags>().index;
@@ -3718,6 +3723,8 @@ private:
 		    inst.Arg(3).Resolve() != Value(0u)) return false;
 		if (memory.idxen && memory.offset != 0u &&
 		    (memory.formatted || memory.data_bits != 32u || (memory.offset & 3u) != 0u)) return false;
+		// Atomics follow the selected candidate of a raw indexed DWORD access.
+		if (atomic) return memory.idxen && !memory.formatted;
 		if (opcode == ValueOpcode::StoreBufferU32)
 			return !memory.formatted ||
 			       (memory.idxen &&
@@ -4305,7 +4312,13 @@ private:
 		if (handle.GetOpcode() != ValueOpcode::GetBufferResource || handle.NumArgs() != 4u ||
 		    handle.Uses().empty()) return false;
 		if (!IndirectBufferAccess(*handle.Uses().front().user)) return false;
-		const bool legacy_store = handle.Uses().front().user->GetOpcode() == ValueOpcode::StoreBufferU32;
+		// Raw DWORD stores and their 32-bit atomic counterparts need a proven key range; wider
+		// accesses use the V# bound.
+		const auto first_access = handle.Uses().front().user->GetOpcode();
+		const bool legacy_store =
+		    first_access == ValueOpcode::StoreBufferU32 ||
+		    (GpuSelectedWritesEnabled() && (first_access == ValueOpcode::BufferAtomicIAdd32 ||
+		                                    first_access == ValueOpcode::BufferAtomicOr32));
 		const auto indexed = m_program.memory_info[handle.Uses().front().user->Flags<MemoryFlags>().index].idxen;
 		for (const auto& use: handle.Uses()) {
 			const auto& inst = *use.user;
@@ -4392,6 +4405,25 @@ private:
 			    })) return false;
 			indirect.table_scalar = true;
 			return finish();
+		}
+		// A raw indexed DWORD access selects a row of a bounded V# table like a wider access.
+		// Its waterfall key needs this maximum under the lane guard so every row offset cannot
+		// wrap.
+		if (indexed && table_source.dword_count == 4u && !plan.split_offsets &&
+		    plan.selection_anchor != nullptr && GpuSelectedWritesEnabled()) {
+			const auto* lane = key.Resolve().TryInstruction();
+			if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
+			    std::ranges::all_of(handle.Uses(), [&](const Use& use) {
+				    return Implies(use.user->Arg(use.user->NumArgs() - 1u), lane->Arg(1));
+			    })) {
+				const auto maximum = SelectorMaximum(lane->Arg(0), {}, 0u, lane->Arg(1));
+				if (maximum <= UINT32_MAX / 4u &&
+				    uint64_t {maximum} * table_stride + table_offset <= UINT32_MAX) {
+					indirect.table_maximum = maximum;
+					indirect.table_scalar  = true;
+					return finish();
+				}
+			}
 		}
 		if (table_stride != 16u) return false;
 		if (table_source.dword_count == 2u) {
@@ -4680,11 +4712,16 @@ private:
 
 	bool TryMakeFiniteDescriptor(Inst& handle, IndirectDescriptorPlan& plan) {
 		const bool sampler = handle.GetOpcode() == ValueOpcode::GetSamplerResource;
-		if ((!sampler && handle.GetOpcode() != ValueOpcode::GetImageResource) ||
-		    handle.NumArgs() != (sampler ? 4u : 8u))
+		const bool buffer =
+		    GpuSelectedWritesEnabled() && handle.GetOpcode() == ValueOpcode::GetBufferResource;
+		if ((!sampler && !buffer && handle.GetOpcode() != ValueOpcode::GetImageResource) ||
+		    handle.NumArgs() != (sampler || buffer ? 4u : 8u))
 			return false;
 		if (std::ranges::any_of(handle.Uses(), [&](const Use& use) {
 			const auto op = use.user->GetOpcode();
+			if (buffer)
+				return BufferAccessOf(op) != BufferAccess::Atomic ||
+				       use.user->GetType() != Type::U32;
 			if (op != ValueOpcode::ImageSampleRaw) return sampler || op != ValueOpcode::ImageGatherRaw;
 			return sampler && (m_program.memory_info[use.user->Flags<MemoryFlags>().index]
 			                       .image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0u;
@@ -5406,8 +5443,9 @@ private:
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				const auto buffer_access = BufferAccessOf(inst.GetOpcode());
-				const bool atomic =
-				    FiniteBufferDescriptorsEnabled() && buffer_access == BufferAccess::Atomic;
+				// Either switch plans atomics on selected descriptors (#77 GPU-keyed, #78 finite).
+				const bool atomic = (FiniteBufferDescriptorsEnabled() || GpuSelectedWritesEnabled()) &&
+				                    buffer_access == BufferAccess::Atomic;
 				const auto flags = inst.Flags<MemoryFlags>();
 				const bool finite_buffer_candidate =
 				    FiniteBufferDescriptorsEnabled() && buffer_access != BufferAccess::None &&
@@ -5452,7 +5490,8 @@ private:
 					}
                     const bool planned =
                         atomic ? (TryMakeFiniteDescriptor(*handle, plan) ||
-                                  TryMakeFiniteBufferDescriptor(*handle, descriptor, plan) ||
+                                  (FiniteBufferDescriptorsEnabled() &&
+                                   TryMakeFiniteBufferDescriptor(*handle, descriptor, plan)) ||
                                   (IndirectBufferAccess(inst) &&
                                    TryMakeIndirectBuffer(*handle, descriptor, plan)))
 					            : (TryMakeNestedDescriptor(*handle, descriptor, plan) ||

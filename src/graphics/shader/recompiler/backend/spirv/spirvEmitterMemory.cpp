@@ -356,12 +356,9 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	    std::invoke_result_t<Fn, const IR::MemoryInfo&, const MemoryResourceAccess&>>;
 	const auto access = [&](uint32_t resource) {
 		mem.resource = resource;
-		if (mem.kind == IR::ResourceKind::Buffer) {
-			const auto& buffer = state.program.info.buffers[resource];
-			if (EmptyIndirectBufferCandidate(state, resource)) {
-				// Empty candidates still carry the format/swizzle needed for OOB loads.
-				return emit(mem, MemoryResourceAccess{});
-			}
+		if (mem.kind == IR::ResourceKind::Buffer && EmptyIndirectBufferCandidate(state, resource)) {
+			// Empty candidates still carry the format/swizzle needed for OOB loads.
+			return emit(mem, MemoryResourceAccess {});
 		}
 		return emit(mem, PrepareMemoryResourceAccess(state, mem));
 	};
@@ -823,37 +820,54 @@ template <typename Fn>
 uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
                           const IR::MemoryInfo& mem, Fn&& operation) {
 	EmitLdsLaneSync(ctx.state, mem);
-	// KYTY_FINITE_BUFFER_DESCRIPTORS: an atomic on a root with planned candidates selects its
-	// descriptor at run time like the other buffer accesses (EmitBufferAccess), with each
-	// candidate's own offset and bounds. Every other atomic keeps the path below unchanged.
-	if (mem.kind == IR::ResourceKind::Buffer && IR::FiniteBufferDescriptorsEnabled()) {
-		const auto& root = ctx.state.program.info.buffers[mem.resource];
-		if (root.indirect_root == mem.resource && !root.indirect_resources.empty()) {
-			return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
-				return EmitBufferAccess(
-				    ctx, inst, mem, 1u,
-				    [&](const IR::MemoryInfo& selected, const MemoryResourceAccess& resource) {
-					    if (resource.object_pointer == 0u) return ConstantU32(ctx.state, 0u);
-					    const auto index = DwordIndex(ctx, inst, selected, resource.byte_offset);
-					    return EmitValueOrZeroIfCondition(
-					        ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index), [&]() {
-						        return operation(EmitMemoryElementPointer(ctx.state, resource, index));
-					        });
-				    });
-			});
-		}
+	const auto* atomic_root = mem.kind == IR::ResourceKind::Buffer
+	                               ? &ctx.state.program.info.buffers[mem.resource]
+	                               : nullptr;
+	// KYTY_GPU_SELECTED_WRITES: an atomic on a GPU-keyed or finite root follows the selected
+	// descriptor with index bounds. KYTY_FINITE_BUFFER_DESCRIPTORS: an atomic on a root with
+	// planned candidates selects its descriptor at run time like the other buffer accesses. Both
+	// go through EmitBufferAccess; with both switches off every atomic keeps the path below.
+	const bool indirect_root = atomic_root != nullptr && IR::GpuSelectedWritesEnabled() &&
+	                           atomic_root->indirect_root == mem.resource;
+	const bool finite_candidates = atomic_root != nullptr && IR::FiniteBufferDescriptorsEnabled() &&
+	                               atomic_root->indirect_root == mem.resource &&
+	                               !atomic_root->indirect_resources.empty();
+	if (!indirect_root && !finite_candidates) {
+		return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+			auto index = DwordIndex(ctx, inst, mem);
+			if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
+				// Keep region-address truncation local to DS atomics.
+				index = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), index,
+				               ConstantU32(ctx.state, 0x3fffu));
+			}
+			const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+			return EmitValueOrZeroIfCondition(
+			    ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index), [&]() {
+				    return operation(EmitMemoryElementPointer(ctx.state, resource, index));
+			    });
+		});
 	}
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
-		auto index = DwordIndex(ctx, inst, mem);
-		if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
-			// Keep region-address truncation local to DS atomics.
-			index = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), index,
-			               ConstantU32(ctx.state, 0x3fffu));
-		}
-		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
-		return EmitValueOrZeroIfCondition(
-		    ctx.state, EmitMemoryElementInBounds(ctx.state, resource, index), [&]() {
-			    return operation(EmitMemoryElementPointer(ctx.state, resource, index));
+		return EmitBufferAccess(
+		    ctx, inst, mem, 1u,
+		    [&](const IR::MemoryInfo& selected, const MemoryResourceAccess& resource) {
+			    if (resource.object_pointer == 0u) return ConstantU32(ctx.state, 0u);
+			    auto index = DwordIndex(ctx, inst, selected, resource.byte_offset);
+			    if (selected.kind == IR::ResourceKind::Lds ||
+			        selected.kind == IR::ResourceKind::Gds) {
+				    // Keep region-address truncation local to DS atomics.
+				    index = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), index,
+				                   ConstantU32(ctx.state, 0x3fffu));
+			    }
+			    const auto element_in_bounds =
+			        EmitMemoryElementInBounds(ctx.state, resource, index);
+			    const auto in_bounds =
+			        indirect_root
+			            ? BufferIndexInBounds(ctx, inst, selected, resource, element_in_bounds)
+			            : element_in_bounds;
+			    return EmitValueOrZeroIfCondition(ctx.state, in_bounds, [&]() {
+				    return operation(EmitMemoryElementPointer(ctx.state, resource, index));
+			    });
 		    });
 	});
 }
