@@ -256,11 +256,13 @@ private:
 			return valid;
 		};
 		const auto op = inst->GetOpcode();
+		// ReadConst wraps the original table read. The validation below follows that
+		// read, so storage-immutable values retain the original address-space check.
 		if ((m_type == RuntimeValueType::ImmutableInteger &&
-		     AddressOpcodeInfoOf(op).access != AddressAccess::None) ||
+		     (op == ValueOpcode::ReadConst || AddressOpcodeInfoOf(op).access != AddressAccess::None)) ||
 		    ((m_type == RuntimeValueType::ImmutableInteger ||
 		      m_type == RuntimeValueType::StorageImmutableInteger) &&
-		     (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
+		     (BufferAccessOf(op) != BufferAccess::None ||
 		      ImageOpcodeInfoOf(op).access != ImageAccess::None ||
 		      SharedAccessOf(op) != SharedAccess::None))) {
 			return finish(false);

@@ -4733,6 +4733,13 @@ private:
 		return found;
 	}
 
+	RuntimeValueType BufferDescriptorWordType() const {
+		if (!m_shader_writes) return RuntimeValueType::Integer;
+		return !m_address_writes
+		           ? RuntimeValueType::StorageImmutableInteger
+		           : RuntimeValueType::ImmutableInteger;
+	}
+
 	bool TryMakeFiniteDescriptor(Inst& handle, IndirectDescriptorPlan& plan) {
 		const bool sampler = handle.GetOpcode() == ValueOpcode::GetSamplerResource;
 		const bool buffer =
@@ -4752,12 +4759,7 @@ private:
 		// A buffer atomic's selected candidates must obey the same immutability rule as a
 		// branch-selected descriptor word (LowerDescriptorValue): memory reads are fine only
 		// when no global store in the shader can rewrite them.
-		auto finite_type = RuntimeValueType::Any;
-		if (buffer) {
-			finite_type = m_shader_writes ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer;
-			if (GpuSelectedWritesEnabled() && m_shader_writes && !m_address_writes)
-				finite_type = RuntimeValueType::StorageImmutableInteger;
-		}
+		const auto finite_type = buffer ? BufferDescriptorWordType() : RuntimeValueType::Any;
 		// Normalize synchronized descriptor words to one GPU ordinal.
 		// Build the complete graph before changing IR so an unsupported leaf is transactional.
 		struct Choice {
@@ -4952,6 +4954,11 @@ private:
 				return record_fail("non_buffer_resource_kind");
 			}
 		}
+
+		const bool uses_write = std::ranges::any_of(handle.Uses(), [](const Use& use) {
+			return BufferAccessOf(use.user->GetOpcode()) != BufferAccess::Read;
+		});
+		const auto word_type = uses_write ? BufferDescriptorWordType() : RuntimeValueType::Any;
 
 		std::list<Inst> scratch;
 		struct ScratchGuard {
@@ -5154,7 +5161,7 @@ private:
 				if (choices[i].descriptor.dwords == descriptor.dwords) return i;
 			}
 			uint32_t bad = 0u;
-			if (ValidateSource(descriptor, bad)) {
+			if (ValidateSource(descriptor, bad, word_type)) {
 				if (++leaf_count > MaxFiniteBufferCandidates) {
 					fail_reason =
 					    fmt::format("exceeded_candidates_bound(>{})", MaxFiniteBufferCandidates);
@@ -5175,7 +5182,7 @@ private:
 			std::array<bool, 4>        word_valid {};
 			const Inst*                branch = nullptr;
 			for (uint32_t w = 0u; w < 4u; ++w) {
-				if (ValidateRuntimeValue(m_program, descriptor.dwords[w], RuntimeValueType::Any)) {
+				if (ValidateRuntimeValue(m_program, descriptor.dwords[w], word_type)) {
 					word_valid[w] = true;
 					continue;
 				}
