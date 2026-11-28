@@ -256,11 +256,13 @@ private:
 			return valid;
 		};
 		const auto op = inst->GetOpcode();
-		if (m_type == RuntimeValueType::ImmutableInteger &&
-		    (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
-		     AddressOpcodeInfoOf(op).access != AddressAccess::None ||
-		     ImageOpcodeInfoOf(op).access != ImageAccess::None ||
-		     SharedAccessOf(op) != SharedAccess::None)) {
+		if ((m_type == RuntimeValueType::ImmutableInteger &&
+		     AddressOpcodeInfoOf(op).access != AddressAccess::None) ||
+		    ((m_type == RuntimeValueType::ImmutableInteger ||
+		      m_type == RuntimeValueType::StorageImmutableInteger) &&
+		     (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
+		      ImageOpcodeInfoOf(op).access != ImageAccess::None ||
+		      SharedAccessOf(op) != SharedAccess::None))) {
 			return finish(false);
 		}
 		if (op == ValueOpcode::ReadConst) {
@@ -1706,8 +1708,9 @@ struct RuntimeValueValidator::Impl {
 	explicit Impl(const ResourcePlan& program)
 	    : validators {RuntimeValidator(program, RuntimeValueType::Any),
 	                  RuntimeValidator(program, RuntimeValueType::Integer),
-	                  RuntimeValidator(program, RuntimeValueType::ImmutableInteger)} {}
-	std::array<RuntimeValidator, 3> validators;
+	                  RuntimeValidator(program, RuntimeValueType::ImmutableInteger),
+	                  RuntimeValidator(program, RuntimeValueType::StorageImmutableInteger)} {}
+	std::array<RuntimeValidator, 4> validators;
 };
 
 RuntimeValueValidator::RuntimeValueValidator(const ResourcePlan& program)

@@ -138,6 +138,8 @@ uint64_t CodegenSwitches() {
 	}
 	// IndirectFormattedStoresEnabled (ShaderIR.h).
 	if (ShaderRecompiler::IR::IndirectFormattedStoresEnabled()) switches |= 32u;
+	// GpuSelectedWritesEnabled (ShaderIR.h).
+	if (ShaderRecompiler::IR::GpuSelectedWritesEnabled()) switches |= 16u;
 	return switches;
 }
 

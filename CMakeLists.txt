@@ -936,6 +936,8 @@ if(BUILD_TESTING)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
 	add_test(NAME shader_cfg_indirect_formatted_stores
 		COMMAND $<TARGET_FILE:shader_cfg_tests> --indirect-formatted-stores-only)
+	add_test(NAME shader_cfg_gpu_selected_writes
+		COMMAND $<TARGET_FILE:shader_cfg_tests> --gpu-selected-writes-only)
 	add_test(NAME shader_corpus COMMAND $<TARGET_FILE:shader_check> --self-test)
 	add_test(NAME driver_repro COMMAND $<TARGET_FILE:driver_repro> --self-test)
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
@@ -979,6 +981,10 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:resource_tracking_tests> --indirect-formatted-stores-only)
 	add_test(NAME resource_tracking_indirect_formatted_stores_off
 		COMMAND $<TARGET_FILE:resource_tracking_tests> --indirect-formatted-stores-off-only)
+	add_test(NAME resource_tracking_gpu_selected_writes
+		COMMAND $<TARGET_FILE:resource_tracking_tests> --gpu-selected-writes-only)
+	add_test(NAME resource_tracking_gpu_selected_writes_off
+		COMMAND $<TARGET_FILE:resource_tracking_tests> --gpu-selected-writes-off-only)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	add_test(NAME win_read_efault COMMAND $<TARGET_FILE:win_read_efault_tests>)
@@ -1006,6 +1012,8 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_compute_indirect_formatted_stores
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --indirect-formatted-stores-only)
+	add_test(NAME shader_recompiler_compute_gpu_selected_writes
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-selected-writes-only)
 	add_test(NAME image_heap COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-heap-only)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)

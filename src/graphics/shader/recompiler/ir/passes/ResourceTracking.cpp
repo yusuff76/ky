@@ -240,6 +240,26 @@ std::vector<uint32_t> AddressUserDataSources(Value root) {
 // Whether a dword of a V# derives from memory the shader reads, within a bounded walk of its
 // operands (as AddressUserDataSources(), through Phis): the GPU computes such a V#. One whose
 // dwords all come from user data is the host's to bind, as a buffer a loop carries for instance.
+bool HasDynamicScalarTableRead(const Inst& handle) {
+	std::vector<const Inst*> pending;
+	std::vector<const Inst*> visited;
+	for (size_t index = 0; index < handle.NumArgs(); ++index)
+		pending.push_back(handle.Arg(index).Resolve().TryInstruction());
+	while (!pending.empty()) {
+		const auto* inst = pending.back();
+		pending.pop_back();
+		if (inst == nullptr || std::ranges::find(visited, inst) != visited.end()) continue;
+		if (visited.size() >= 256u) return false;
+		visited.push_back(inst);
+		if (inst->GetOpcode() == ValueOpcode::ReadConstBuffer && inst->NumArgs() == 2u &&
+		    !inst->Arg(1).Resolve().IsImmediate())
+			return true;
+		for (size_t index = 0; index < inst->NumArgs(); ++index)
+			pending.push_back(inst->Arg(index).Resolve().TryInstruction());
+	}
+	return false;
+}
+
 bool DerivesFromMemory(const Inst& handle) {
 	constexpr size_t         MaxVisited = 256;
 	std::vector<const Inst*> visited;
@@ -791,6 +811,7 @@ private:
 		bool split_offsets = false;
 		bool retain_reads = false;
 		bool table_indexed = false;
+		bool                       keyed_raw_write  = false;
 		const Inst* table_read = nullptr;
 		const Inst* selection_anchor = nullptr;
 	};
@@ -1374,9 +1395,11 @@ private:
 			return cached->second;
 		}
 		const auto [branch, true_arg] = BranchOfPhi(*inst);
-		if (branch == nullptr ||
-		    !ValidateRuntimeValue(m_program, branch->condition, m_shader_writes
-		        ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer) ||
+		auto branch_type =
+		    m_shader_writes ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer;
+		if (GpuSelectedWritesEnabled() && m_shader_writes && !m_address_writes)
+			branch_type = RuntimeValueType::StorageImmutableInteger;
+		if (branch == nullptr || !ValidateRuntimeValue(m_program, branch->condition, branch_type) ||
 		    !ValidateRuntimeValue(m_program, inst->Arg(0)) ||
 		    !ValidateRuntimeValue(m_program, inst->Arg(1))) {
 			return value;
@@ -1671,13 +1694,14 @@ private:
 		m_program.srt_plan_complete = true;
 	}
 
-	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword) const {
+	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword,
+	                    RuntimeValueType type = RuntimeValueType::Any) const {
 		for (uint32_t i = 0; i < descriptor.dword_count; i++) {
 			bad_dword = i;
 			if (descriptor.dwords[i].Resolve().GetType() != Type::U32) {
 				return false;
 			}
-			if (!ValidateRuntimeValue(m_program, descriptor.dwords[i])) {
+			if (!ValidateRuntimeValue(m_program, descriptor.dwords[i], type)) {
 				return false;
 			}
 		}
@@ -3677,8 +3701,11 @@ private:
 
 	bool IndirectBufferAccess(const Inst& inst) const {
 		const auto opcode = inst.GetOpcode();
+		const bool atomic =
+		    GpuSelectedWritesEnabled() &&
+		    (opcode == ValueOpcode::BufferAtomicIAdd32 || opcode == ValueOpcode::BufferAtomicOr32);
 		const bool extended = IndirectFormattedStoresEnabled();
-		if (opcode != ValueOpcode::StoreBufferU32 && opcode != ValueOpcode::StoreBufferU32x2 &&
+		if (!atomic && opcode != ValueOpcode::StoreBufferU32 && opcode != ValueOpcode::StoreBufferU32x2 &&
 		    opcode != ValueOpcode::StoreBufferU8 && opcode != ValueOpcode::StoreBufferU32x4 &&
 		    opcode != ValueOpcode::LoadBufferU32x2 && opcode != ValueOpcode::LoadBufferU32x3 &&
 		    opcode != ValueOpcode::LoadBufferU32x4 &&
@@ -3692,6 +3719,8 @@ private:
 		    inst.Arg(3).Resolve() != Value(0u)) return false;
 		if (memory.idxen && memory.offset != 0u &&
 		    (memory.formatted || memory.data_bits != 32u || (memory.offset & 3u) != 0u)) return false;
+		// Atomics follow the selected candidate of a raw indexed DWORD access.
+		if (atomic) return memory.idxen && !memory.formatted;
 		if (opcode == ValueOpcode::StoreBufferU32)
 			return !memory.formatted ||
 			       (memory.idxen &&
@@ -4279,7 +4308,14 @@ private:
 		if (handle.GetOpcode() != ValueOpcode::GetBufferResource || handle.NumArgs() != 4u ||
 		    handle.Uses().empty()) return false;
 		if (!IndirectBufferAccess(*handle.Uses().front().user)) return false;
-		const bool legacy_store = handle.Uses().front().user->GetOpcode() == ValueOpcode::StoreBufferU32;
+		// Raw DWORD stores and their 32-bit atomic counterparts need a proven key range; wider
+		// accesses use the V# bound.
+		const auto first_access = handle.Uses().front().user->GetOpcode();
+		const bool legacy_store =
+		    first_access == ValueOpcode::StoreBufferU32 ||
+		    (GpuSelectedWritesEnabled() && (first_access == ValueOpcode::BufferAtomicIAdd32 ||
+		                                    first_access == ValueOpcode::BufferAtomicOr32));
+		plan.keyed_raw_write = legacy_store;
 		const auto indexed = m_program.memory_info[handle.Uses().front().user->Flags<MemoryFlags>().index].idxen;
 		for (const auto& use: handle.Uses()) {
 			const auto& inst = *use.user;
@@ -4366,6 +4402,25 @@ private:
 			    })) return false;
 			indirect.table_scalar = true;
 			return finish();
+		}
+		// A raw indexed DWORD access selects a row of a bounded V# table like a wider access.
+		// Its waterfall key needs this maximum under the lane guard so every row offset cannot
+		// wrap.
+		if (indexed && table_source.dword_count == 4u && !plan.split_offsets &&
+		    plan.selection_anchor != nullptr && GpuSelectedWritesEnabled()) {
+			const auto* lane = key.Resolve().TryInstruction();
+			if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
+			    std::ranges::all_of(handle.Uses(), [&](const Use& use) {
+				    return Implies(use.user->Arg(use.user->NumArgs() - 1u), lane->Arg(1));
+			    })) {
+				const auto maximum = SelectorMaximum(lane->Arg(0), {}, 0u, lane->Arg(1));
+				if (maximum <= UINT32_MAX / 4u &&
+				    uint64_t {maximum} * table_stride + table_offset <= UINT32_MAX) {
+					indirect.table_maximum = maximum;
+					indirect.table_scalar  = true;
+					return finish();
+				}
+			}
 		}
 		if (table_stride != 16u) return false;
 		if (table_source.dword_count == 2u) {
@@ -4654,15 +4709,29 @@ private:
 
 	bool TryMakeFiniteDescriptor(Inst& handle, IndirectDescriptorPlan& plan) {
 		const bool sampler = handle.GetOpcode() == ValueOpcode::GetSamplerResource;
-		if ((!sampler && handle.GetOpcode() != ValueOpcode::GetImageResource) ||
-		    handle.NumArgs() != (sampler ? 4u : 8u))
+		const bool buffer =
+		    GpuSelectedWritesEnabled() && handle.GetOpcode() == ValueOpcode::GetBufferResource;
+		if ((!sampler && !buffer && handle.GetOpcode() != ValueOpcode::GetImageResource) ||
+		    handle.NumArgs() != (sampler || buffer ? 4u : 8u))
 			return false;
 		if (std::ranges::any_of(handle.Uses(), [&](const Use& use) {
 			const auto op = use.user->GetOpcode();
+			if (buffer)
+				return BufferAccessOf(op) != BufferAccess::Atomic ||
+				       use.user->GetType() != Type::U32;
 			if (op != ValueOpcode::ImageSampleRaw) return sampler || op != ValueOpcode::ImageGatherRaw;
 			return sampler && (m_program.memory_info[use.user->Flags<MemoryFlags>().index]
 			                       .image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0u;
 		})) return false;
+		// A buffer atomic's selected candidates must obey the same immutability rule as a
+		// branch-selected descriptor word (LowerDescriptorValue): memory reads are fine only
+		// when no global store in the shader can rewrite them.
+		auto finite_type = RuntimeValueType::Any;
+		if (buffer) {
+			finite_type = m_shader_writes ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer;
+			if (GpuSelectedWritesEnabled() && m_shader_writes && !m_address_writes)
+				finite_type = RuntimeValueType::StorageImmutableInteger;
+		}
 		// Normalize synchronized descriptor words to one GPU ordinal.
 		// Build the complete graph before changing IR so an unsupported leaf is transactional.
 		struct Choice {
@@ -4679,7 +4748,7 @@ private:
 			const auto index = static_cast<uint32_t>(choices.size());
 			choices.push_back({descriptor});
 			uint32_t bad = 0;
-			if (ValidateSource(descriptor, bad)) {
+			if (ValidateSource(descriptor, bad, finite_type)) {
 				// Finite inline samplers have literal leaves; live descriptor tables use the
 				// existing direct sampler planning path.
 				if (sampler && !std::ranges::all_of(
@@ -4705,7 +4774,8 @@ private:
 				const auto* selected = descriptor.dwords[word].TryInstruction();
 				if (selected == nullptr || selected->GetOpcode() != op ||
 				    selected->Parent() != branch->Parent()) {
-					if (!ValidateRuntimeValue(m_program, descriptor.dwords[word])) return UINT32_MAX;
+					if (!ValidateRuntimeValue(m_program, descriptor.dwords[word], finite_type))
+						return UINT32_MAX;
 					continue;
 				}
 				if (phi ? selected->NumArgs() != count || selected->NumPhiBlocks() != count
@@ -4816,8 +4886,10 @@ private:
 		m_writes_storage_or_address.reset();
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
+				const bool atomic = GpuSelectedWritesEnabled() &&
+				                    BufferAccessOf(inst.GetOpcode()) == BufferAccess::Atomic;
 				if ((ImageOpcodeInfoOf(inst.GetOpcode()).access == ImageAccess::None &&
-				     !IndirectBufferAccess(inst)) ||
+				     !IndirectBufferAccess(inst) && !atomic) ||
 				    inst.NumArgs() == 0u) {
 					continue;
 				}
@@ -4852,11 +4924,14 @@ private:
 						    })) return;
 						plan.read_dwords = 4u;
 					}
-					if (TryMakeNestedDescriptor(*handle, descriptor, plan) ||
-					    (sampler && TryMakeFiniteDescriptor(*handle, plan)) ||
-					    TryMakeTableDescriptor(*handle, descriptor, plan) ||
-					    (!sampler && (TryMakeFiniteDescriptor(*handle, plan) ||
-					                  TryMakeIndirectBuffer(*handle, descriptor, plan)))) {
+					if (atomic ? (TryMakeFiniteDescriptor(*handle, plan) ||
+					              TryMakeIndirectBuffer(*handle, descriptor, plan))
+					           : TryMakeNestedDescriptor(*handle, descriptor, plan) ||
+					             (sampler && TryMakeFiniteDescriptor(*handle, plan)) ||
+					             TryMakeTableDescriptor(*handle, descriptor, plan) ||
+					             (!sampler &&
+					              (TryMakeFiniteDescriptor(*handle, plan) ||
+					               TryMakeIndirectBuffer(*handle, descriptor, plan)))) {
 						for (const auto& previous: m_indirect_descriptors) {
 							if (plan.reads[0] != nullptr && previous.reads[0] == plan.reads[0] &&
 							    !EquivalentValue(m_program, previous.key, plan.key))
@@ -4869,7 +4944,7 @@ private:
 					plan_handle(inst.Arg(1), 4u, memory.sampler * 4u, true,
 					            (memory.image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0u);
 				}
-				plan_handle(inst.Arg(0), IndirectBufferAccess(inst) ? 4u : 8u,
+				plan_handle(inst.Arg(0), atomic || IndirectBufferAccess(inst) ? 4u : 8u,
 				            memory.resource * 4u, false);
 			}
 		}
@@ -5176,6 +5251,35 @@ private:
 		if (buffer != BufferAccess::None) {
 			handle = inst.Arg(0).Resolve().TryInstruction();
 			const auto* indirect = handle == nullptr ? nullptr : FindIndirectDescriptor(*handle);
+			const auto  address_write_fallback = [&] {
+				if (m_program.stage != ShaderType::Compute || memory.kind != ResourceKind::Buffer ||
+				    m_address_writes || !memory.SupportsIndirectBufferWrite(op) ||
+				    !DerivesFromMemory(*handle) || !CollectUserDataBase(*handle))
+					return false;
+				// A raw DWORD store or 32-bit integer atomic through a V# the GPU computes from a
+				// base in user data and fields it loads: it writes guest memory by device address,
+				// with the V#'s own bounds checked on the GPU. (Port of TheCruZ's d002d3e2 and
+				// eb965965, KytyPS5 PR #2469 line.) Only trusted while nothing else in the shader
+				// can rewrite the memory those fields were loaded from.
+				m_program.has_address_writes            = true;
+				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+				return true;
+			};
+			const auto* planned_indirect =
+			    indirect != nullptr && m_sources[indirect->source].indirect_descriptor
+			        ? &*m_sources[indirect->source].indirect_descriptor
+			        : nullptr;
+			const bool unproven_keyed_write =
+			    indirect != nullptr && indirect->keyed_raw_write &&
+			    (planned_indirect == nullptr || (!planned_indirect->table_maximum.has_value() &&
+			                                     planned_indirect->key_count.IsEmpty()));
+			if (handle != nullptr && GpuSelectedWritesEnabled() && buffer != BufferAccess::Read &&
+			    IndirectBufferAccess(inst) && HasDynamicScalarTableRead(*handle) &&
+			    (!memory.idxen || unproven_keyed_write)) {
+				if (address_write_fallback()) return;
+				Fail(flags.pc, "buffer descriptor is not a valid runtime value; keyed raw writes "
+				               "require indexed access and a proven descriptor bound");
+			}
 			if (indirect != nullptr) {
 				source = indirect->source;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
@@ -5187,19 +5291,7 @@ private:
 					return;
 				}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
-				if (source == UINT32_MAX && m_program.stage == ShaderType::Compute &&
-				    memory.kind == ResourceKind::Buffer && memory.SupportsIndirectBufferWrite(op) &&
-				    DerivesFromMemory(*handle) && CollectUserDataBase(*handle)) {
-					// A raw DWORD store or 32-bit integer atomic through a V# the GPU computes from a
-					// base in user data and
-					// fields it loads (a record count or offset only the GPU knows): it writes guest
-					// memory by device address, like a FLAT store, with the V#'s own bounds checked
-					// on the GPU. Only memory that a cached buffer holds is written. (Port of
-					// TheCruZ's d002d3e2 and eb965965, KytyPS5 PR #2469 line.)
-					m_program.has_address_writes            = true;
-					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
-					return;
-				}
+				if (source == UINT32_MAX && address_write_fallback()) return;
 				if (source == UINT32_MAX) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
