@@ -8198,10 +8198,11 @@ void TestGpuSelectedWritesOff() {
     f.Emit(ValueOpcode::BufferAtomicOr32,
            {f.Buffer(words), lane, Value(0u), Value(0u), Value(1u), active},
            f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true, .coherent = true}, 0x60u));
-    f.PlanAndTrack();
-    Check(!f.program.has_address_writes &&
-              f.program.memory_info.back().kind == ResourceKind::Buffer,
-          "switch-off keyed atomic planning changed the upstream direct-descriptor behavior");
+    // With the switch off, atomics never reach the finite/table descriptor planner (that is
+    // gated on KYTY_GPU_SELECTED_WRITES), so a dynamically-keyed scalar table read is exactly
+    // as unsupported for an atomic as it was before this feature existed.
+    CheckFatal([&] { f.PlanAndTrack(); }, "not a valid runtime value",
+               "switch-off keyed atomic planning changed the upstream direct-descriptor behavior");
   }
 }
 
