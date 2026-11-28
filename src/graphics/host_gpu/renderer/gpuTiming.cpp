@@ -377,6 +377,11 @@ void ReaderThread() {
 	uint64_t   window_flips  = g_flips.load(std::memory_order_relaxed);
 	std::vector<Chunk*> work;
 	std::vector<Chunk*> done;
+	// Chunks resolved in the previous round. They are reset and reused one round (100 ms) later:
+	// the GPU can finish a short buffer before the thread that submitted it has returned from
+	// vkQueueSubmit, and a reset in that window would race the submission's bookkeeping (the
+	// validation layers report it as a write to a query that was not reset).
+	std::vector<Chunk*> cooling;
 	for (;;) {
 		{
 			std::unique_lock lock {g_mutex};
@@ -387,7 +392,6 @@ void ReaderThread() {
 			work.assign(g_ended.begin(), g_ended.end());
 			g_ended.clear();
 		}
-		done.clear();
 		std::vector<Chunk*> keep;
 		const auto          now = Clock::now();
 		for (auto* chunk: work) {
@@ -402,11 +406,13 @@ void ReaderThread() {
 		}
 		{
 			std::scoped_lock lock {g_mutex};
-			for (auto* chunk: done) {
+			for (auto* chunk: cooling) {
 				Recycle(chunk, true);
 			}
 			g_ended.insert(g_ended.begin(), keep.begin(), keep.end());
 		}
+		cooling.swap(done);
+		done.clear();
 		const double seconds = std::chrono::duration<double>(now - window_start).count();
 		if (seconds >= g_report_seconds) {
 			const uint64_t flips = g_flips.load(std::memory_order_relaxed);
