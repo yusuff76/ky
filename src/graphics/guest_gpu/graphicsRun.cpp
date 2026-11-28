@@ -19,6 +19,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/computePrescan.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/command_processor/psviOracle.h"
 #include "graphics/guest_gpu/command_processor/rawCommandBuffer.h"
 #include "graphics/guest_gpu/command_processor/waitDiagnostics.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -64,6 +65,7 @@ static thread_local GuestGpu*     g_gpu_state         = nullptr;
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
+	PsviOracle::Init();
 	WaitDiag::StartReporter();
 	for (auto& limit: m_packet_limit) {
 		limit.store(UINT64_MAX, std::memory_order_relaxed);
@@ -89,6 +91,7 @@ void GuestGpu::Shutdown() {
 	if (m_thread.joinable()) {
 		m_thread.join();
 	}
+	PsviOracle::Finish();
 	m_shutdown_complete = true;
 }
 
@@ -375,10 +378,19 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			const auto queue_id = m_interrupt_event_id == 0
 			                          ? 0u
 			                          : 1u + static_cast<uint32_t>(m_interrupt_event_id) - GuestGpu::ComputeQueueBase;
-			if (g_gpu_state->TakeWaitRelease(queue_id)) return;
+			if (g_gpu_state->TakeWaitRelease(queue_id)) {
+				if (PsviOracle::On()) {
+					PsviOracle::WaitEval(reinterpret_cast<uint64_t>(addr), sizeof(T), func, ref, mask,
+					                     value, false, true);
+				}
+				return;
+			}
 		}
 		NoteWaitPoll(addr, sizeof(T) == sizeof(uint64_t), func, ref, mask, value);
 		SuspendPm4();
+	} else if (PsviOracle::On()) {
+		PsviOracle::WaitEval(reinterpret_cast<uint64_t>(addr), sizeof(T), func, ref, mask, value,
+		                     true, false);
 	}
 }
 
@@ -432,6 +444,7 @@ void CommandProcessor::NoteWaitPoll(const void* address, bool is64, uint32_t fun
 }
 
 void CommandProcessor::NoteLabelWrite(const void* address, uint64_t value, uint32_t size) {
+	if (PsviOracle::On()) PsviOracle::LabelWrite(reinterpret_cast<uint64_t>(address), value, size);
 	if (WaitDiag::Enabled()) {
 		WaitDiag::Global().NoteLabel(reinterpret_cast<uint64_t>(address), value, size,
 		                             DiagnosticsSlot(), WaitDiag::NowMs());
@@ -844,6 +857,7 @@ bool GuestGpu::Process(Submission& submission) {
 				m_renderer.RunGarbageCollector();
 			}
 			cp.BufferFlush();
+			if (PsviOracle::On()) PsviOracle::SuspendPoint();
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
@@ -865,6 +879,11 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
+	const auto oracle_queue   = m_interrupt_event_id == 0
+	                                ? 0u
+	                                : 1u + static_cast<uint32_t>(m_interrupt_event_id) -
+	                                      GuestGpu::ComputeQueueBase;
+	if (PsviOracle::On()) PsviOracle::BeginSubmission(oracle_queue, commands.data());
 	// Once per submission (the toggle takes a mutex). A resumed submission resolves its views
 	// again: the guest may have remapped or rewritten the rest of a span while it waited.
 	m_raw_mode = RawCommandBuffer::SubmissionMode();
@@ -882,6 +901,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 
 	ProcessPm4(execution);
 	if (execution.m_buffer_stack.empty()) {
+		if (PsviOracle::On()) PsviOracle::SubmissionEnd(oracle_queue, commands.data());
 		// The end of a submission closes the indirect-argument window.
 		NoteGuestSync();
 		return Pm4ProcessResult::Complete;
@@ -997,6 +1017,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
 			EXIT_NOT_IMPLEMENTED(packet_dw > remaining_dw);
+			if (PsviOracle::On()) {
+				PsviOracle::PredicatedSkip(queue_id, cursor.commands.data() + cursor.offset_dw, packet,
+				                           remaining_dw, cursor.commands.data());
+			}
 			cursor.offset_dw += packet_dw;
 			execution.m_made_progress = true;
 			continue;
@@ -1022,12 +1046,19 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
+		const bool oracle = PsviOracle::On();
+		if (oracle) {
+			PsviOracle::BeginPacket(queue_id, cursor.commands.data() + cursor.offset_dw, packet,
+			                        remaining_dw, cursor.commands.data());
+		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
+			if (oracle) PsviOracle::AbortPacket();
 			return;
 		}
+		if (oracle) PsviOracle::EndPacket(packet_dw);
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
 		if (g_gpu_state != nullptr && g_gpu_state->m_counting) {
@@ -1167,6 +1198,7 @@ void CommandProcessor::CountDraw() {
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	if (Common::NullBackend::Enabled()) {
 		Common::NullBackend::Add(Common::NullBackend::Counter::Draws);
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullBackend);
 		return;
 	}
 	CountDraw();
@@ -1300,6 +1332,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                           uint32_t draw_initiator, bool indexed) {
 	if (Common::NullBackend::Enabled()) {
 		Common::NullBackend::Add(Common::NullBackend::Counter::Draws);
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullBackend);
 		return;
 	}
 	CountDraw();
@@ -1317,6 +1350,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	if (count_addr != nullptr && GpuDrawIndirectCountEnabled() &&
 	    m_renderer.GetGraphics().draw_indirect_count_enabled) {
 		if (max_count_or_count == 0) {
+			if (PsviOracle::On()) PsviOracle::DrawCount(0, false, false);
 			return;
 		}
 		const auto count_vaddr = reinterpret_cast<uint64_t>(count_addr);
@@ -1338,6 +1372,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 			                               .index_type_and_size = m_index_type_and_size,
 			                               .indirect            = records}));
 			if (issued) {
+				if (PsviOracle::On()) PsviOracle::DrawCount(max_count_or_count, true, false);
 				m_num_instances_addr       = 0;
 				m_num_instances_count_addr = count_vaddr;
 				m_num_instances_args_addr  = args_addr;
@@ -1386,6 +1421,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	        ? max_count_or_count
 	        : ClampIndirectDrawCount(count_mirrored ? mirrored_count : uint32_t {*count_addr},
 	                                 max_count_or_count);
+	if (PsviOracle::On()) PsviOracle::DrawCount(draw_count, false, false);
 	if (draw_count == 0) {
 		return;
 	}
@@ -1418,6 +1454,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		stats->Add(readback_start, draw_count, false);
 	}
 	const uint32_t max_indices = m_index_buffer_size != 0 ? m_index_buffer_size : UINT32_MAX;
+	if (PsviOracle::On()) PsviOracle::DrawCount(draw_count, false, true);
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
 		if (!indexed) {
@@ -1452,6 +1489,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
                                       uint32_t thread_group_z, uint32_t mode) {
 	if (Common::NullBackend::Enabled()) {
 		Common::NullBackend::Add(Common::NullBackend::Counter::Dispatches);
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullBackend);
 		return;
 	}
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
@@ -1472,6 +1510,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	if (Common::NullBackend::Enabled()) {
 		Common::NullBackend::Add(Common::NullBackend::Counter::Dispatches);
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullBackend);
 		return;
 	}
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
@@ -1488,6 +1527,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	if (Common::NullBackend::Enabled()) {
 		Common::NullBackend::Add(Common::NullBackend::Counter::Draws);
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullBackend);
 		return;
 	}
 	CountDraw();
@@ -1724,6 +1764,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		LOGF("CommandProcessor::Flip()\n");
 	}
 	NoteGuestSync();
+	if (PsviOracle::On()) PsviOracle::Flip(false);
 	if (Common::NullBackend::Enabled()) {
 		// Shown at once: no vblank wait, nothing presented (videoOut.cpp).
 		const auto request =
@@ -1745,6 +1786,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	if (PsviOracle::On()) PsviOracle::Flip(true);
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	if (Common::NullBackend::Enabled()) {

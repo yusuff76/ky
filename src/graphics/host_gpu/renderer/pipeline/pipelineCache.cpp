@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/command_processor/psviOracle.h"
 #include "common/compilePause.h"
 
 #include "common/cpuReplay.h"
@@ -1177,6 +1178,10 @@ const ShaderModule* PipelineCache::GetProgramImpl(const ShaderParams& params, In
 	m_lookup_key.user_data_count = params.user_data_count;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	m_lookup_key_ready           = true;
+	if (PsviOracle::On()) {
+		PsviOracle::Program(&input_info, static_cast<uint32_t>(options.stage), params.Base(), params.hash,
+		                    params.user_data_count, m_lookup_key.static_state);
+	}
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
@@ -2866,6 +2871,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
+	if (PsviOracle::On()) {
+		PsviOracle::GraphicsPipeline(key, targets, state.mrt_mask, static_cast<uint32_t>(state.topology));
+	}
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	if (!inserted) {

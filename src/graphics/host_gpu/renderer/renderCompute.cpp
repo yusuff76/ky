@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/command_processor/psviOracle.h"
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -1313,8 +1314,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
                                     bool async_compute) {
 	m_context.GetCommandScheduler().StartOperation();
 	auto& sh_ctx = buffer.GetShaders();
+	if (PsviOracle::On()) PsviOracle::HostOp(thread_group_x, thread_group_y, thread_group_z);
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ZeroWork);
 		static std::atomic<uint32_t> log_count {0};
 		if (log_count.fetch_add(1, std::memory_order_relaxed) < 32) {
 			LOGF("GraphicsRenderDispatchDirect: skipping zero-sized dispatch groups=%ux%ux%u "
@@ -1329,6 +1332,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	DrainSkippedDispatches(buffer);
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		Common::FrameHoles::NoteDispatchSkip(Common::FrameHoles::DispatchSkipReason::NullShader);
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullShader);
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
 		     thread_group_x, thread_group_y, thread_group_z, mode);
@@ -1380,12 +1384,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::FailedShader);
 		NoteSkippedDispatch(capture, ComputeBufferUses(input_info.stage));
 		Common::FrameHoles::NoteDispatchSkip(Common::FrameHoles::DispatchSkipReason::FailedShader);
 		return;
 	}
 	std::vector<SkipTaint::Use> uses;
 	if (SkipOnTaintedInput(m_skip_taint, input_info.stage, 0, uses)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::SkipTaint);
 		NoteSkippedDispatch(capture, uses);
 		Common::FrameHoles::NoteDispatchSkip(Common::FrameHoles::DispatchSkipReason::Tainted);
 		return;
@@ -1398,6 +1404,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 		if (JudgeLargeDispatch(input_info.stage, cs_regs, input_info.threads_num, final_groups, mode,
 		                       0)) {
+			if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::DispatchLimit);
 			TaintLimitSkip(m_skip_taint, uses);
 			ResetBindings();
 			return;
@@ -1419,6 +1426,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ComputeConsumed);
 		ResetBindings();
 		return;
 	}
@@ -1431,6 +1439,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, false);
+	if (PsviOracle::On()) {
+		PsviOracle::ComputeStage(input_info);
+		PsviOracle::ComputePipeline(input_info.stage.module->id);
+	}
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -1466,6 +1478,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto accesses = CollectDispatchAccesses(input_info, bindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::Executed);
 	auto vk_buffer = buffer.DispatchHandle();
 	auto* tracker  = buffer.GetBarrierTracker();
 	const ShaderBarrierOptions barrier_options {.tracker = tracker, .accesses = &accesses};
@@ -1642,6 +1655,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_context.GetCommandScheduler().StartOperation();
 	Common::LockGuard lock(m_context.GetMutex());
 	DrainSkippedDispatches(buffer);
+	if (PsviOracle::On()) PsviOracle::HostOp(0, 0, args_addr);
 	vk::DispatchIndirectCommand args {};
 	auto&                       cache = m_context.GetBufferCache();
 	if (m_indirect_sequence == 0) {
@@ -1690,10 +1704,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		             LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args));
 	}
 	if (args_known && (args.x == 0 || args.y == 0 || args.z == 0)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ZeroWork);
 		return;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullShader);
 		Common::FrameHoles::NoteDispatchSkip(Common::FrameHoles::DispatchSkipReason::NullShader);
 		return;
 	}
@@ -1709,12 +1725,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::FailedShader);
 		NoteSkippedDispatch(capture, ComputeBufferUses(input_info.stage));
 		Common::FrameHoles::NoteDispatchSkip(Common::FrameHoles::DispatchSkipReason::FailedShader);
 		return;
 	}
 	std::vector<SkipTaint::Use> uses;
 	if (SkipOnTaintedInput(m_skip_taint, input_info.stage, args_addr, uses)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::SkipTaint);
 		NoteSkippedDispatch(capture, uses);
 		Common::FrameHoles::NoteDispatchSkip(Common::FrameHoles::DispatchSkipReason::Tainted);
 		return;
@@ -1723,6 +1741,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		const uint32_t final_groups[3] = {args.x, args.y, args.z};
 		if (JudgeLargeDispatch(input_info.stage, cs_regs, input_info.threads_num, final_groups, mode,
 		                       args_addr)) {
+			if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::DispatchLimit);
 			TaintLimitSkip(m_skip_taint, uses);
 			ResetBindings();
 			return;
@@ -1734,6 +1753,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, false);
+	if (PsviOracle::On()) {
+		PsviOracle::ComputeStage(input_info);
+		PsviOracle::ComputePipeline(input_info.stage.module->id);
+	}
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -1797,6 +1820,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (!direct) accesses.AddRead(args_addr, sizeof(vk::DispatchIndirectCommand));
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::Executed);
 	auto vk_buffer = buffer.DispatchHandle();
 	auto* tracker  = buffer.GetBarrierTracker();
 	const ShaderBarrierOptions barrier_options {.tracker = tracker, .accesses = &accesses};

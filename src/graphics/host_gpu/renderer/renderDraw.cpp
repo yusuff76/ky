@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/command_processor/psviOracle.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
@@ -362,6 +363,14 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 			viewport.width = 1.0f;
 			scissor.extent = {0, 0};
 		}
+	}
+	if (PsviOracle::On()) {
+		const float oracle_viewport[6] = {viewports[0].x,      viewports[0].y,
+		                                  viewports[0].width,  viewports[0].height,
+		                                  viewports[0].minDepth, viewports[0].maxDepth};
+		PsviOracle::Viewport(oracle_viewport, scissors[0].offset.x, scissors[0].offset.y,
+		                     scissors[0].extent.width, scissors[0].extent.height, viewport_count,
+		                     rendering.width, rendering.height);
 	}
 	dynamic_state.SetViewports(std::span {viewports}.first(viewport_count));
 	dynamic_state.SetScissors(std::span {scissors}.first(viewport_count));
@@ -1122,8 +1131,10 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
 	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	if (PsviOracle::On()) PsviOracle::GraphicsStages(state);
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::FailedShader);
 		if (Common::FrameHoles::Enabled()) {
 			Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::FailedShader,
 			                                 CollectDrawTargetAddresses(buffer.GetRegisters()));
@@ -1137,6 +1148,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
 	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
 	                         &ShaderVertexInputInfo::stage)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::PrepareSkip);
 		return false;
 	}
 	auto& targets       = m_targets;
@@ -1194,6 +1206,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 
 	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::PrepareSkip);
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
 		// Enabled() first: the target list is only built when the report is on.
 		if (Common::FrameHoles::Enabled()) {
@@ -1363,6 +1376,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&      ucfg                     = buffer.GetUserConfig();
 	const bool primitive_restart_enable = state.primitive_restart_enable;
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ConsumedSpecial);
 		return;
 	}
 	// KYTY_SKIP_TAINT: an indirect draw whose records a skipped dispatch was to write reads stale
@@ -1384,6 +1398,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				     "(tainted ranges=%zu)\n",
 				     m_skip_taint.Size());
 			}
+			if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::SkipTaint);
 			return;
 		}
 	}
@@ -1415,11 +1430,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                                                    limits.maxTaskWorkGroupTotalCount));
 	} else if (mesh_prepass) {
 		if (emit.indirect.count == 0) {
+			if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::MeshEmpty);
 			return;
 		}
 	} else if (mesh_active) {
 		const auto primitives = mesh.InputPrimitiveCount(draw.index_count);
 		if (primitives == 0 || draw.instance_count == 0) {
+			if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::MeshEmpty);
 			return;
 		}
 		mesh_groups = (primitives - 1u) / mesh.primitives_per_group + 1u;
@@ -1780,6 +1797,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		GpuBreadcrumbs::End(*graphics, command, crumb);
 		occlusion_queries.End(command, occlusion_query);
 	};
+	if (PsviOracle::On()) {
+		PsviOracle::SetStatus(!pipeline.pipeline && skippable ? PsviOracle::AsyncSkip
+		                                                      : PsviOracle::Executed);
+	}
 	if (!pipeline.pipeline && skippable && async_mode == 3) {
 		PipelineCache::GraceWait(pipeline, std::chrono::milliseconds {20});
 	}
@@ -1861,17 +1882,24 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	Common::LockGuard lock(m_context.GetMutex());
 	DrainSkippedDispatches(buffer);
+	if (PsviOracle::On()) {
+		PsviOracle::HostOp(args.index_count, args.instance_count,
+		                   reinterpret_cast<uint64_t>(args.index_addr));
+	}
 	if (args.index_count == 0 || (args.instance_count == 0 && args.indirect.address == 0)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ZeroWork);
 		return true;
 	}
 
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ConsumedSpecial);
 		ResetBindings();
 		return true;
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullShader);
 		if (Common::FrameHoles::Enabled()) {
 			Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::NullShader,
 			                                 CollectDrawTargetAddresses(buffer.GetRegisters()));
@@ -1903,6 +1931,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
 	                       .indirect_draw    = args.indirect.address != 0};
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NoTopology);
 		return true;
 	}
 
@@ -1932,6 +1961,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::PrepareSkip);
 		ResetBindings();
 		return true;
 	}
@@ -1941,6 +1971,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	                                  args.base_vertex, args.first_instance, args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
+	} else if (PsviOracle::On()) {
+		PsviOracle::SetStatus(PsviOracle::NoEmit);
 	}
 	ResetBindings();
 	return emit.has_value();
@@ -1957,17 +1989,21 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	Common::LockGuard lock(m_context.GetMutex());
 	DrainSkippedDispatches(buffer);
+	if (PsviOracle::On()) PsviOracle::HostOp(args.vertex_count, args.instance_count, 0);
 	if (args.indirect.address == 0 && (args.vertex_count == 0 || args.instance_count == 0)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ZeroWork);
 		return true;
 	}
 
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::ConsumedSpecial);
 		ResetBindings();
 		return true;
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NullShader);
 		if (Common::FrameHoles::Enabled()) {
 			Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::NullShader,
 			                                 CollectDrawTargetAddresses(buffer.GetRegisters()));
@@ -1997,10 +2033,12 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
 	                       .indirect_draw    = args.indirect.address != 0};
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::NoTopology);
 		ResetBindings();
 		return true;
 	}
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::PrepareSkip);
 		ResetBindings();
 		return true;
 	}
@@ -2016,6 +2054,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 			     sh_ctx.GetVs().es_regs.data_addr, sh_ctx.GetVs().gs_regs.data_addr);
 		}
 		// Enabled() first: the target list is only built when the report is on.
+		if (PsviOracle::On()) PsviOracle::SetStatus(PsviOracle::RectNoExports);
 		if (Common::FrameHoles::Enabled()) {
 			Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::RectNoExports,
 			                                 CollectDrawTargetAddresses(buffer.GetRegisters()));
@@ -2030,6 +2069,8 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	                                  args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
+	} else if (PsviOracle::On()) {
+		PsviOracle::SetStatus(PsviOracle::NoEmit);
 	}
 	ResetBindings();
 	return emit.has_value();
