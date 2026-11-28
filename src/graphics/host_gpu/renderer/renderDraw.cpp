@@ -6,6 +6,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/frameHoles.h"
 #include "common/logging/log.h"
 #include "common/perfSummary.h"
 #include "common/profiler.h"
@@ -433,6 +434,20 @@ static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
 
 	const auto& vs = sh_ctx.GetVs();
 	return vs.es_regs.data_addr != 0;
+}
+
+static std::vector<uint64_t> CollectDrawTargetAddresses(const HW::Context& context) {
+	std::vector<uint64_t> addrs;
+	const uint32_t        mask = context.GetRenderTargetMask();
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; ++slot) {
+		if (((mask >> slot) & 1u) == 0u) continue;
+		const auto addr = context.GetRenderTarget(slot).base.addr;
+		if (addr != 0) addrs.push_back(addr);
+	}
+	const auto& depth = context.GetDepthRenderTarget();
+	const auto  zaddr = depth.z_write_base_addr != 0 ? depth.z_write_base_addr : depth.z_read_base_addr;
+	if (zaddr != 0) addrs.push_back(zaddr);
+	return addrs;
 }
 
 struct DrawCallInfo {
@@ -964,6 +979,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 
 	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
+		Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::NoTargets,
+		                         CollectDrawTargetAddresses(buffer.GetRegisters()));
 		return false;
 	}
 
@@ -1266,7 +1283,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	    static_cast<bool>(m_targets.depth.image_id) &&
 	    static_cast<bool>(m_targets.depth.AttachmentWriteAspects());
 	const bool skippable = async_mode != 0 && !full_screen && !shader_write_stages &&
-	                       (async_mode >= 2 || !depth_writes);
+	                       (async_mode >= 2 || !depth_writes || state.deferrable);
 	// A draw that waits may start with an unoptimized pipeline (KYTY_FAST_PIPELINES).
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets,
 	                                                                  false, !skippable);
@@ -1402,11 +1419,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		record(vk_buffer, pipeline.pipeline);
 	} else {
 		m_context.GetCommandScheduler().Split(
-		    [record, skippable, &occlusion_queries, occlusion_query,
-		     pending = pipeline.Pending()](vk::CommandBuffer command) {
+		    [this, record, skippable, stall_deferrable = state.deferrable, &occlusion_queries,
+		     occlusion_query, pending = pipeline.Pending()](vk::CommandBuffer command) {
 			    if (skippable && !pending.Ready()) {
 				    occlusion_queries.End(command, occlusion_query);
 				    PipelineCache::NoteSkippedDraw();
+				    if (stall_deferrable) {
+					    m_context.GetPipelineCache().NoteDeferredNewTarget();
+				    }
 			    } else {
 				    record(command, pending.Get());
 			    }
@@ -1483,6 +1503,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::NullShader,
+		                         CollectDrawTargetAddresses(buffer.GetRegisters()));
 		return true;
 	}
 
@@ -1575,6 +1597,8 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		Common::FrameHoles::NoteDrawSkip(Common::FrameHoles::DrawSkipReason::NullShader,
+		                         CollectDrawTargetAddresses(buffer.GetRegisters()));
 		return true;
 	}
 

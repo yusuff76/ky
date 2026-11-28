@@ -82,7 +82,7 @@ bool IsRuntimeSelect(ValueOpcode op) {
 	       op == ValueOpcode::SelectF32;
 }
 
-bool IsRuntimeUniformOp(ValueOpcode op) {
+bool IsRuntimeUniformOpImpl(ValueOpcode op) {
 	switch (op) {
 		case ValueOpcode::ConditionRef:
 		case ValueOpcode::BitCastU32F32:
@@ -271,11 +271,15 @@ private:
 			return valid;
 		};
 		const auto op = inst->GetOpcode();
-		if (m_type == RuntimeValueType::ImmutableInteger &&
-		    (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
-		     AddressOpcodeInfoOf(op).access != AddressAccess::None ||
-		     ImageOpcodeInfoOf(op).access != ImageAccess::None ||
-		     SharedAccessOf(op) != SharedAccess::None)) {
+		// ReadConst wraps the original table read. The validation below follows that
+		// read, so storage-immutable values retain the original address-space check.
+		if ((m_type == RuntimeValueType::ImmutableInteger &&
+		     (op == ValueOpcode::ReadConst || AddressOpcodeInfoOf(op).access != AddressAccess::None)) ||
+		    ((m_type == RuntimeValueType::ImmutableInteger ||
+		      m_type == RuntimeValueType::StorageImmutableInteger) &&
+		     (BufferAccessOf(op) != BufferAccess::None ||
+		      ImageOpcodeInfoOf(op).access != ImageAccess::None ||
+		      SharedAccessOf(op) != SharedAccess::None))) {
 			return finish(false);
 		}
 		if (op == ValueOpcode::ReadConst) {
@@ -400,7 +404,7 @@ private:
 				return finish(false);
 			}
 		} else if (op != ValueOpcode::ReadConst && op != ValueOpcode::ReadConstBuffer &&
-		           op != ValueOpcode::LoadAddressU32 && !IsRuntimeUniformOp(op)) {
+		           op != ValueOpcode::LoadAddressU32 && !IsRuntimeUniformOpImpl(op)) {
 			return finish(false);
 		}
 		return finish(ValidateArguments(*inst, true));
@@ -772,7 +776,8 @@ WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
 		}
 		default:
 			// The other runtime-uniform ops are strict; a U32x2 pair is only read through its extracts.
-			if (!IsRuntimeUniformOp(inst.GetOpcode()) || inst.GetOpcode() == ValueOpcode::CompositeConstructU32x2)
+			if (!IsRuntimeUniformOpImpl(inst.GetOpcode()) ||
+			    inst.GetOpcode() == ValueOpcode::CompositeConstructU32x2)
 				return {};
 			for (size_t i = 0; i < inst.NumArgs(); ++i) {
 				node.args.push_back(arg(inst.Arg(i)));
@@ -1600,6 +1605,10 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 
 } // namespace
 
+bool IsRuntimeUniformOp(ValueOpcode opcode) {
+	return IsRuntimeUniformOpImpl(opcode);
+}
+
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
 	WalkerCompiler(plan, *plan.srt_code).Compile(values);
@@ -1790,8 +1799,9 @@ struct RuntimeValueValidator::Impl {
 	explicit Impl(const ResourcePlan& program)
 	    : validators {RuntimeValidator(program, RuntimeValueType::Any),
 	                  RuntimeValidator(program, RuntimeValueType::Integer),
-	                  RuntimeValidator(program, RuntimeValueType::ImmutableInteger)} {}
-	std::array<RuntimeValidator, 3> validators;
+	                  RuntimeValidator(program, RuntimeValueType::ImmutableInteger),
+	                  RuntimeValidator(program, RuntimeValueType::StorageImmutableInteger)} {}
+	std::array<RuntimeValidator, 4> validators;
 };
 
 RuntimeValueValidator::RuntimeValueValidator(const ResourcePlan& program)

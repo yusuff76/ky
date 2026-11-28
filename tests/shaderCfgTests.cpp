@@ -7698,6 +7698,186 @@ void TestNewShaderRecompilerBufferAtomicsGuardedByBounds() {
   }
 }
 
+void TestFiniteBufferDescriptorPhiAtomic() {
+  constexpr uint32_t no_offset_register = 125u << 25u;
+  constexpr uint32_t first_descriptor_offset = 16u;
+  constexpr uint32_t second_descriptor_offset = 32u;
+  constexpr uint32_t s_load_dwordx4_s20_from_s0 = EncodeSmem0(0x02, 20, 0);
+  constexpr uint32_t s4_descriptor = 4u / 4u;
+  constexpr uint32_t s20_descriptor = 20u / 4u;
+  constexpr uint32_t buffer_load_dword = 0x0c;
+  constexpr uint32_t buffer_atomic_add = 0x32;
+  constexpr uint32_t v_cmp_lt_u32_vcc_1_v1 = EncodeVopc(0xc1, 129, 1);
+  constexpr uint32_t s_cbranch_vccz_over_second_load = EncodeSopp(0x06, 2);
+  constexpr uint32_t op_atomic_iadd = 234u;
+  const uint32_t shader[] = {
+      s_load_dwordx4_s20_from_s0, no_offset_register | first_descriptor_offset,
+      EncodeMubuf0(buffer_load_dword, 0, false), EncodeMubuf1(1, s4_descriptor, 0),
+      v_cmp_lt_u32_vcc_1_v1,
+      s_cbranch_vccz_over_second_load,
+      s_load_dwordx4_s20_from_s0, no_offset_register | second_descriptor_offset,
+      EncodeMubuf0(buffer_atomic_add, 0, false), EncodeMubuf1(0, s20_descriptor, 0),
+      EncodeSopp(0x01),
+  };
+  std::array<uint32_t, 12> table{};
+  table[first_descriptor_offset / 4u] = 0x2000u;
+  table[first_descriptor_offset / 4u + 2u] = 4u;
+  table[second_descriptor_offset / 4u] = 0x3000u;
+  table[second_descriptor_offset / 4u + 2u] = 4u;
+  const auto table_address = reinterpret_cast<uint64_t>(table.data());
+  const std::array<uint32_t, 8> user_data{static_cast<uint32_t>(table_address),
+                                          static_cast<uint32_t>(table_address >> 32u), 0u, 0u,
+                                          0x4000u, 0u, 4u, 0u};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  for (const uint32_t second_stride : {0u, 4u}) {
+    table[second_descriptor_offset / 4u + 1u] = second_stride << 16u;
+    const auto result = RecompileForTest(shader, options);
+    const auto &buffers = result.program.info.buffers;
+    Check(!result.program.info.uses_dma && buffers.size() == 3u,
+          "finite Phi atomic did not bind both candidate buffers");
+    Check(std::ranges::count_if(buffers, [](const auto &buffer) { return buffer.atomic; }) == 2,
+          "a finite Phi candidate is not tracked as atomically written");
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto atomics = SpirvInstructionOpcodeCount(result.spirv, op_atomic_iadd);
+    Check(second_stride == 0u ? atomics >= 1u : atomics == 2u,
+          "finite Phi atomic does not act on the chosen buffer");
+  }
+}
+
+void TestIndirectFormattedStoreTypedIr() {
+  using namespace Libs::Graphics::ShaderRecompiler;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using F = Libs::Graphics::Prospero::BufferFormat;
+  const auto run = [](ValueOpcode opcode, uint32_t bits, uint32_t components,
+                      uint32_t dwords, F format, uint32_t swizzle) {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.user_data_count = 16u;
+    auto storage = std::make_unique<Block>();
+    auto *block = storage.get();
+    program.block_storage.push_back(std::move(storage));
+    program.blocks.push_back(block);
+    block->terminator.kind = CFG::TerminatorKind::Return;
+    std::array<Value, 4> table_words;
+    for (uint32_t word = 0; word < table_words.size(); ++word)
+      table_words[word] = Value(&block->AppendNewInst(
+          ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(word))}));
+    const auto table = Value(&block->AppendNewInst(
+        ValueOpcode::GetBufferResource, {table_words[0], table_words[1], table_words[2], table_words[3]}));
+    const auto lane = Value(&block->AppendNewInst(ValueOpcode::LaneId));
+    const auto key = Value(&block->AppendNewInst(
+        ValueOpcode::ReadFirstLane, {lane, Value(true)}));
+    const auto offset = Value(&block->AppendNewInst(
+        ValueOpcode::ShiftLeftLogical32, {key, Value(4u)}));
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < words.size(); ++word) {
+      program.memory_info.push_back({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u,
+                                     .component_index = word, .component_count = 4u});
+      auto& read = block->AppendNewInst(ValueOpcode::ReadConstBuffer, {table, offset});
+      read.SetFlags(MemoryFlags{.index = word});
+      words[word] = Value(&read);
+    }
+    const auto handle = Value(&block->AppendNewInst(
+        ValueOpcode::GetBufferResource, {words[0], words[1], words[2], words[3]}));
+    Value data = Value(42u);
+    if (opcode == ValueOpcode::StoreBufferU32x2)
+      data = Value(&block->AppendNewInst(ValueOpcode::CompositeConstructU32x2,
+                                        {Value(42u), Value(43u)}));
+    else if (opcode == ValueOpcode::StoreBufferU32x3)
+      data = Value(&block->AppendNewInst(ValueOpcode::CompositeConstructU32x3,
+                                        {Value(42u), Value(43u), Value(44u)}));
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .data_dwords = dwords,
+                                   .data_bits = bits, .component_count = components,
+                                   .formatted = true, .idxen = true, .coherent = true});
+    auto& store = block->AppendNewInst(opcode, {handle, lane, Value(0u), Value(0u), data, Value(true)});
+    store.SetFlags(MemoryFlags{.index = static_cast<uint32_t>(program.memory_info.size() - 1u)});
+    ShaderComputeInputInfo compute{};
+    TrackResources(program, {}, {}, {.compute = &compute});
+    Check(program.info.buffers.size() == 1u && program.info.buffers[0].written,
+          "indirect formatted typed-IR store was not tracked as a write");
+    const auto plan = ExtractResourcePlan(program);
+    std::array<uint32_t, 8> descriptors{};
+    for (uint32_t row = 0; row < 2u; ++row) {
+      const auto first = row * 4u;
+      descriptors[first] = 0x1000u + row * 0x1000u;
+      descriptors[first + 1] = 16u << 16u;
+      descriptors[first + 2] = 16u;
+      descriptors[first + 3] = uint32_t(format) << 12u | swizzle;
+    }
+    const auto address = reinterpret_cast<uint64_t>(descriptors.data());
+    const std::array<uint32_t, 16> user_data{
+        static_cast<uint32_t>(address),
+        static_cast<uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), 2u, 0x5204u};
+    const SrtRuntime runtime{.user_data = user_data,
+                             .read_specialization_memory = ReadHostTestMemory};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization),
+          "indirect formatted typed-IR store did not materialize");
+    ApplyResourceSpecialization(program, specialization);
+    TranslateResult translated;
+    translated.program = std::move(program);
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    options.user_data = user_data;
+    const auto compiled = CompileProgram(std::move(translated), options, specialization);
+    CheckSpirvBinaryValidates(compiled.spirv);
+  };
+  run(ValueOpcode::StoreBufferU32x3, 32u, 3u, 3u, F::k32_32_32_32Float,
+      Libs::Graphics::DstSel(4, 5, 6, 7));
+  run(ValueOpcode::StoreBufferU32, 16u, 2u, 1u, F::k16_16Float,
+      Libs::Graphics::DstSel(4, 5, 0, 1));
+  run(ValueOpcode::StoreBufferU32x2, 16u, 4u, 2u, F::k16_16_16_16Float,
+      Libs::Graphics::DstSel(4, 5, 6, 7));
+}
+
+void TestBufferAtomicOnPhiOfTwoDescriptors() {
+  constexpr uint32_t no_offset_register = 125u << 25u;
+  constexpr uint32_t first_descriptor_offset = 16u;
+  constexpr uint32_t second_descriptor_offset = 32u;
+  constexpr uint32_t s_load_dwordx4_s20_from_s0 = EncodeSmem0(0x02, 20, 0);
+  constexpr uint32_t s4_descriptor = 4u / 4u;
+  constexpr uint32_t s20_descriptor = 20u / 4u;
+  constexpr uint32_t buffer_load_dword = 0x0c;
+  constexpr uint32_t buffer_atomic_add = 0x32;
+  constexpr uint32_t v_cmp_lt_u32_vcc_1_v1 = EncodeVopc(0xc1, 129, 1);
+  constexpr uint32_t s_cbranch_vccz_over_second_load = EncodeSopp(0x06, 2);
+  constexpr uint32_t op_atomic_iadd = 234u;
+  const uint32_t shader[] = {
+      s_load_dwordx4_s20_from_s0, no_offset_register | first_descriptor_offset,
+      EncodeMubuf0(buffer_load_dword, 0, false), EncodeMubuf1(1, s4_descriptor, 0),
+      v_cmp_lt_u32_vcc_1_v1,
+      s_cbranch_vccz_over_second_load,
+      s_load_dwordx4_s20_from_s0, no_offset_register | second_descriptor_offset,
+      EncodeMubuf0(buffer_atomic_add, 0, false), EncodeMubuf1(0, s20_descriptor, 0),
+      EncodeSopp(0x01),
+  };
+  std::array<uint32_t, 12> table{};
+  table[first_descriptor_offset / 4u] = 0x2000u;
+  table[first_descriptor_offset / 4u + 2u] = 4u;
+  table[second_descriptor_offset / 4u] = 0x3000u;
+  table[second_descriptor_offset / 4u + 2u] = 4u;
+  const auto table_address = reinterpret_cast<uint64_t>(table.data());
+  const std::array<uint32_t, 8> user_data{static_cast<uint32_t>(table_address),
+                                          static_cast<uint32_t>(table_address >> 32u), 0u, 0u,
+                                          0x4000u, 0u, 4u, 0u};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  for (const uint32_t second_stride : {0u, 4u}) {
+    table[second_descriptor_offset / 4u + 1u] = second_stride << 16u;
+    const auto result = RecompileForTest(shader, options);
+    const auto &buffers = result.program.info.buffers;
+    Check(!result.program.info.uses_dma && buffers.size() == 3u,
+          "atomic on a Phi of two descriptors did not bind both buffers");
+    Check(std::ranges::count_if(buffers, [](const auto &buffer) { return buffer.atomic; }) == 2,
+          "a buffer chosen by the Phi is not tracked as atomically written");
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto atomics = SpirvInstructionOpcodeCount(result.spirv, op_atomic_iadd);
+    Check(second_stride == 0u ? atomics >= 1u : atomics == 2u,
+          "atomic on a Phi of two descriptors does not act on the chosen buffer");
+  }
+}
+
 void TestCapturedBufferAtomicsX2() {
   using ShaderRecompiler::IR::ValueOpcode;
   struct Case {
@@ -14251,10 +14431,16 @@ void TestSpirvLoopIterationGuard() {
       EncodeSopp(0x02, 0xfffcu),   // continue/backedge
       EncodeSopp(0x01),
   };
-  const auto options = MakeCompileOptions(ShaderType::Compute);
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.shader_hash = Spirv::LoopIterationShaderHash();
   const auto plain = RecompileForTest(shader, options).spirv;
   Spirv::SetLoopIterationLimitDefault(1000);
   const auto guarded = RecompileForTest(shader, options).spirv;
+  if (options.shader_hash != 0) {
+    options.shader_hash ^= 1;
+    Check(RecompileForTest(shader, options).spirv == plain,
+          "loop guard: unrelated shader changed when a single hash was selected");
+  }
   Spirv::SetLoopIterationLimitDefault(0);
   CheckSpirvBinaryValidates(plain);
   CheckSpirvBinaryValidates(guarded);
@@ -14536,6 +14722,36 @@ int main(int argc, char** argv) {
   }
   if (g_pass_bench.enabled) {
     ShaderRecompiler::SetPassTimingHook(PassBenchHook);
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--indirect-formatted-stores-only") == 0) {
+#ifdef _WIN32
+    _putenv_s("KYTY_INDIRECT_FORMATTED_STORES", "1");
+#else
+    setenv("KYTY_INDIRECT_FORMATTED_STORES", "1", 1);
+#endif
+    EnsureConfigInitialized();
+    TestIndirectFormattedStoreTypedIr();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--gpu-selected-writes-only") == 0) {
+#ifdef _WIN32
+    _putenv_s("KYTY_GPU_SELECTED_WRITES", "1");
+#else
+    setenv("KYTY_GPU_SELECTED_WRITES", "1", 1);
+#endif
+    EnsureConfigInitialized();
+    TestBufferAtomicOnPhiOfTwoDescriptors();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--finite-buffer-descriptors-only") == 0) {
+#ifdef _WIN32
+    _putenv_s("KYTY_FINITE_BUFFER_DESCRIPTORS", "1");
+#else
+    setenv("KYTY_FINITE_BUFFER_DESCRIPTORS", "1", 1);
+#endif
+    EnsureConfigInitialized();
+    TestFiniteBufferDescriptorPhiAtomic();
+    return 0;
   }
 
   EnsureConfigInitialized();
