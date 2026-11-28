@@ -536,6 +536,11 @@ add_executable(driver_cache_file_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(driver_cache_file_tests PRIVATE ${inc_headers})
 
+add_executable(pipeline_create_stats_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PipelineCreateStatsTests.cpp"
+)
+target_include_directories(pipeline_create_stats_tests PRIVATE ${inc_headers})
+
 add_executable(lru_cache_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/LruCacheTests.cpp"
 )
@@ -913,6 +918,7 @@ if(BUILD_TESTING)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME wait_diagnostics COMMAND $<TARGET_FILE:wait_diagnostics_tests>)
 	add_test(NAME driver_cache_file COMMAND $<TARGET_FILE:driver_cache_file_tests>)
+	add_test(NAME pipeline_create_stats COMMAND $<TARGET_FILE:pipeline_create_stats_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME readback_batch COMMAND $<TARGET_FILE:readback_batch_tests>)
 	add_test(NAME skip_taint COMMAND $<TARGET_FILE:skip_taint_tests>)
@@ -1075,6 +1081,7 @@ if(BUILD_TESTING)
 		bit_array_tests
 		wait_diagnostics_tests
 		driver_cache_file_tests
+		pipeline_create_stats_tests
 		lru_cache_tests
 		readback_batch_tests
 		skip_taint_tests
