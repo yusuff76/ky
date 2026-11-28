@@ -8340,7 +8340,7 @@ void TestBranchSelectedDescriptorWord() {
   }
 }
 
-void TestFiniteBufferAtomic() {
+void TestGpuSelectedFiniteBufferAtomic() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   const auto Build = [](Fixture& fixture, ValueOpcode atomic, Value data) {
     auto* entry = fixture.block;
@@ -10701,7 +10701,7 @@ int main(int argc, char **argv) {
 #endif
       Run("GPU-keyed raw indexed stores", TestGpuKeyedRawIndexedStore);
       Run("branch-selected descriptor word", TestBranchSelectedDescriptorWord);
-      Run("finite buffer atomic", TestFiniteBufferAtomic);
+      Run("GPU-selected finite buffer atomic", TestGpuSelectedFiniteBufferAtomic);
       std::cout << "GPU-selected write tests passed\n";
       return 0;
     }
