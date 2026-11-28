@@ -342,6 +342,38 @@ void DefineDescriptors(EmitterState& state) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationCoherent);
 					}
 				}
+				// KYTY_RO_BUFFERS: slots no access writes are read through a NonWritable alias
+				// (PrepareStorageBufferResourceAccess). A written buffer that is selected at run
+				// time may land on any slot, and coherent accesses poll memory other waves write:
+				// then no slot qualifies.
+				if (IR::ReadOnlyBuffersEnabled() && !info.coherent_buffers) {
+					auto& slots = state.ro_buffer_slots;
+					slots.assign(counts[index], 0);
+					bool dynamic_write = false;
+					for (const auto& resource: info.buffers) {
+						if (resource.written && (resource.indirect_root != IR::BufferResource::NoIndirectBuffer ||
+						                         resource.descriptor_index >= slots.size())) {
+							dynamic_write = true;
+						}
+						if (resource.read && resource.descriptor_index < slots.size()) {
+							slots[resource.descriptor_index] = 1;
+						}
+					}
+					for (const auto& resource: info.buffers) {
+						if ((resource.written || resource.atomic) && resource.descriptor_index < slots.size()) {
+							slots[resource.descriptor_index] = 0;
+						}
+					}
+					if (dynamic_write) slots.assign(slots.size(), 0);
+					if (std::ranges::any_of(slots, [](uint8_t slot) { return slot != 0; })) {
+						auto& alias = state.storage_buffers_ro;
+						alias.type  = StorageBufferType(state, state.storage_buffers[2]);
+						alias.variable = Define(ArrayType(alias.type), "buffers_ro");
+						state.builder.AddAnnotation(spv::OpDecorate, alias.variable, spv::DecorationNonWritable);
+					} else {
+						slots.clear();
+					}
+				}
 				break;
 			}
 			case IR::DescriptorBindingKind::BdaPagetable:

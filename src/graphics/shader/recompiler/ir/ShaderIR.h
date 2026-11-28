@@ -276,6 +276,33 @@ struct ImageResource {
 	return enabled;
 }
 
+// KYTY_WIDE_LOADS=1 (PSVISHOPT): bounds-checked dword loads from storage-buffer descriptors load
+// unconditionally and select zero when out of range, instead of a branch around each load (the
+// device bounds-checks descriptor accesses itself: robustBufferAccess, null descriptors), and the
+// dwords of one multi-dword raw buffer load address one shared first dword, so the device compiler
+// sees adjacent loads in one block and merges them into one wide load. Out-of-range dwords still
+// read zero, each by its own compare. Read once; part of the generated code (own shader store).
+[[nodiscard]] inline bool WideLoadsEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_WIDE_LOADS");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
+// KYTY_RO_BUFFERS=1 (PSVISHOPT): storage-buffer descriptor slots that no access of the program
+// writes (and that no dynamically indexed write can reach) are read through a second variable on
+// the same binding decorated NonWritable, so the device compiler may treat those loads as
+// read-only (reorder them, scalar loads for uniform addresses). Not for programs with coherent
+// (GLC/polling) buffer accesses. Read once; part of the generated code (own shader store).
+[[nodiscard]] inline bool ReadOnlyBuffersEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_RO_BUFFERS");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
 // Read once; finite descriptor plans change generated code, so A/B runs need separate caches.
 [[nodiscard]] inline bool FiniteBufferDescriptorsEnabled() {
 	static const bool enabled = [] {

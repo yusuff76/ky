@@ -369,9 +369,16 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	                             .non_uniform      = non_uniform,
 	                             .memory_access    = coherent ? spv::MemoryAccessVolatileMask
 	                                                          : spv::MemoryAccessMaskNone};
+	// KYTY_RO_BUFFERS: a never-written slot is read through the NonWritable alias.
+	auto variable = buffer.variable;
+	if (!non_uniform && !coherent && &buffer == &state.storage_buffers[2] &&
+	    state.storage_buffers_ro.variable != 0 && static_index < state.ro_buffer_slots.size() &&
+	    state.ro_buffer_slots[static_index] != 0) {
+		variable = state.storage_buffers_ro.variable;
+	}
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
-	                          buffer.variable, array_index);
+	                          variable, array_index);
 	if (non_uniform) {
 		state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
 		state.builder.RequireCapability(spv::CapabilityShaderNonUniform);

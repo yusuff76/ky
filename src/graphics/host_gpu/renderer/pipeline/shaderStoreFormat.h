@@ -83,6 +83,10 @@ inline uint64_t CodegenSwitches() {
 	if (ShaderRecompiler::IR::F16PackNativeEnabled()) switches |= 16u;
 	// GraphicContext::ComputeWave64HalvesForced.
 	if (env("KYTY_COMPUTE_WAVE64_HALVES")[0] == '1') switches |= 32u;
+	// WideLoadsEnabled (ShaderIR.h).
+	if (ShaderRecompiler::IR::WideLoadsEnabled()) switches |= uint64_t {1} << 33u;
+	// ReadOnlyBuffersEnabled (ShaderIR.h).
+	if (ShaderRecompiler::IR::ReadOnlyBuffersEnabled()) switches |= uint64_t {1} << 34u;
 	return switches;
 }
 

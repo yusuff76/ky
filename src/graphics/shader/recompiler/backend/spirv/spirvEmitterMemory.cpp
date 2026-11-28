@@ -516,8 +516,8 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                           const MemoryResourceAccess& resource) {
 	const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
-	return EmitValueOrZeroIfCondition(
-	    ctx.state, EmitStorageElementInBounds(ctx.state, resource, index),
+	return EmitDescriptorLoadOrZero(
+	    ctx.state, resource, EmitStorageElementInBounds(ctx.state, resource, index),
 	    [&]() { return LoadWordInBounds(ctx, resource, index); });
 }
 
@@ -1436,11 +1436,39 @@ uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& bu
 	    });
 }
 
+// KYTY_WIDE_LOADS: the components of a raw buffer load are consecutive dwords of one 32-bit
+// descriptor view when the V# does not swizzle (BufferByteAddress).
+bool WideRawComponents(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
+                       const MemoryResourceAccess& resource) {
+	if (!IR::WideLoadsEnabled() || mem.kind != IR::ResourceKind::Buffer || resource.physical_address ||
+	    resource.element_bits != 32u || resource.object_pointer == 0u) {
+		return false;
+	}
+	const auto packed  = StorageBufferPackedStride(ctx.state, mem);
+	const bool runtime = (packed & IR::BufferResource::RuntimeStride) != 0u;
+	return !((runtime || (packed & 0x3fffu) != 0u) && (packed & (1u << 14u)) != 0u);
+}
+
 uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                        const MemoryResourceAccess& resource, uint32_t components) {
 	auto&      state  = ctx.state;
 	const auto scalar = [&] {
 		std::array<uint32_t, 4> values {};
+		if (components > 1u && WideRawComponents(ctx, mem, resource)) {
+			// KYTY_WIDE_LOADS: component c reads dword first + c. Equal to its own address
+			// (RebaseRawComponent) unless the guest byte offsets of one load wrap past 2^32; each
+			// dword keeps its own range check.
+			const auto first =
+			    DwordIndex(ctx, inst, RebaseRawComponent(mem, 0), resource.byte_offset);
+			for (uint32_t component = 0; component < components; component++) {
+				const auto index =
+				    component == 0u ? first : EmitAddU32(state, first, ConstantU32(state, component));
+				values[component] = EmitDescriptorLoadOrZero(
+				    state, resource, EmitStorageElementInBounds(state, resource, index),
+				    [&]() { return LoadWordInBounds(ctx, resource, index); });
+			}
+			return ConstructU32Composite(state, components, values);
+		}
 		for (uint32_t component = 0; component < components; component++) {
 			values[component] =
 			    LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource);
@@ -2230,7 +2258,7 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                                                  ConstantU32(state, last_element));
 	}
 	const auto condition = EmitStorageElementInBounds(state, access, element);
-	ctx.Define(inst, EmitValueOrZeroIfCondition(state, condition, [&]() {
+	ctx.Define(inst, EmitDescriptorLoadOrZero(state, access, condition, [&]() {
 		           return EmitNative<spv::OpLoad, IR::Type::U32>(
 		               state, EmitMemoryElementPointer(state, access, element));
 	           }));

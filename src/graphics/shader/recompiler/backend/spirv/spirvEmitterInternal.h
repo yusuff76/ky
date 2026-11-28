@@ -119,6 +119,9 @@ struct EmitterState {
 	bool                                             workgroup_buffer_coherence = false;
 	uint32_t                                         lane_half               = 0;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
+	// KYTY_RO_BUFFERS: NonWritable alias of storage_buffers[2] for the slots in ro_buffer_slots.
+	BufferDefinition                                 storage_buffers_ro {};
+	std::vector<uint8_t>                             ro_buffer_slots;
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
 	std::vector<uint32_t>                           memory_strides; // Run-time V# strides.
@@ -702,6 +705,24 @@ template <typename Fn>
 uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&& fn) {
 	return EmitValueOrDefaultIfCondition(state, condition, TypeU32(state), ConstantU32(state, 0),
 	                                     std::forward<Fn>(fn));
+}
+
+// A dword load from a storage-buffer descriptor guarded by `condition` (its range check): zero
+// when the condition is false. KYTY_WIDE_LOADS (IR::WideLoadsEnabled): the load runs
+// unconditionally and a select keeps zero, instead of a branch around it. Descriptor accesses are
+// bounds-checked by the device (robustBufferAccess is always on; empty slots are null
+// descriptors), so a load past the guest's range reads some byte of the bound range or zero and
+// the select discards it. Device addresses (physical_address) and other kinds keep the branch.
+template <typename Fn>
+uint32_t EmitDescriptorLoadOrZero(EmitterState& state, const MemoryResourceAccess& access,
+                                  uint32_t condition, Fn&& fn) {
+	if (IR::WideLoadsEnabled() && !access.physical_address &&
+	    (access.kind == IR::ResourceKind::Buffer || access.kind == IR::ResourceKind::ScalarBuffer)) {
+		const auto value = fn();
+		if (condition == ConstantBool(state, true)) return value;
+		return Select(state, TypeU32(state), condition, value, ConstantU32(state, 0));
+	}
+	return EmitValueOrZeroIfCondition(state, condition, std::forward<Fn>(fn));
 }
 
 template <typename Fn>
