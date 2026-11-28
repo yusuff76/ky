@@ -80,10 +80,16 @@ std::string LoadError() {
 #endif
 }
 
-// PSVI's scan thread only. TryReadBacking copies through the backing alias, which the GPU page
-// tracker never protects: no fault, no lock, no wait for the GPU thread (memoryAddressSpace.inc).
+// PSVI's scan thread only. CopySparseMemory first copies through the backing alias (lock-free;
+// the GPU page tracker never protects it), and for memory outside the backing (private mappings
+// such as the program image, which TryReadBacking alone refuses: pi_obs saw ~65 unreadable
+// indirect register tables per frame that way) copies them directly under the shared
+// memory-state lock. The backing path never faults. The private path is fault-free only while
+// nothing write/read-protects private mappings, which holds with KYTY_NULL_GPU=1 (no page
+// tracking at all); before PSVI runs beside the GPU page tracker this path needs a
+// protection-aware copy (or a refusal for tracked pages). No game thread is involved either way.
 int32_t ReadGuest(const void* /*ctx*/, uint64_t addr, uint8_t* out, size_t len) {
-	return LibKernel::Memory::TryReadBacking(addr, out, len) ? 0 : 1;
+	return LibKernel::Memory::CopySparseMemory(addr, out, len) ? 0 : 1;
 }
 
 void Log(const void* /*ctx*/, const uint8_t* msg, size_t len) {
