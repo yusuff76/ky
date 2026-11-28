@@ -7,6 +7,7 @@
 #include "common/stringUtils.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaryStore.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderStoreFailureCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderStoreFormat.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -53,14 +54,11 @@ using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
 
-enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout, FailedProgram };
-
-// Precedes each record's zstd frame.
-struct Frame {
-	uint32_t compressed_size = 0;
-	uint32_t raw_size        = 0;
-	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
-};
+// The record layout, the module id and the version live in shaderStoreFormat.h (shared with the
+// translator library's offline reader).
+using ShaderStore::Frame;
+using ShaderStore::IoKey;
+using ShaderStore::Record;
 
 // Changes with every build, so records never meet code that encodes them differently. Zero when
 // the executable cannot be found.
@@ -91,22 +89,9 @@ uint64_t BuildStamp() {
 	return error ? 0 : static_cast<uint64_t>(time);
 }
 
-// The store's own format: what this file and pipelineCache.cpp make of the translator's output.
-// KYTY_SHADER_CACHE_STAMP names the translator alone (the sources under graphics/shader and the
-// guest_gpu definitions they include), so it no longer changes when this code does. BUMP THIS
-// whenever any of these change:
-//   - the record framing or the fields of a record (Frame, Record, IoKey, IoModule, the store
-//     header);
-//   - GraphicsPipelineKey or a struct in it, which records hold as raw bytes (the asserts below
-//     fail when their layout changes);
-//   - the module id formula (PipelineCache::CompileModule, ReplayRecipe);
-//   - what a translation is given (the CompileOptions of PipelineCache::GetProgramImpl and of the
-//     translations ahead, SpirvProfile's meaning for the same bytes).
-// Version 1 leaves the header as it was before the constant existed. Version 2 adds the negative
-// FailedProgram record to the record stream; translator capability generations travel inside that
-// record and do not change the header again. Version 3 adds the shared-memory storage bit to the
-// serialized compute static_state (IoKey); a store from an earlier version must not serve it.
-constexpr uint64_t StoreFormatVersion = 3;
+// StoreFormatVersion (shaderStoreFormat.h): BUMP IT whenever the record framing or fields, the
+// pipeline key layout (asserted below), the module id formula or what a translation is given
+// change (the full list is there).
 
 static_assert(sizeof(PipelineStaticParameters) == 118 && sizeof(PipelineRenderingState) == 44 &&
                   sizeof(PipelineVertexInputState) == 354 && sizeof(GraphicsPipelineKey) == 548 &&
@@ -119,79 +104,26 @@ static_assert(sizeof(PipelineStaticParameters) == 118 && sizeof(PipelineRenderin
               "stored pipeline keys changed their layout: bump StoreFormatVersion, then update "
               "these numbers");
 
-// The translator's code-generation switches read from the environment that Profile does not
-// hold: a store written with one of them changed must not serve a run without it. Each switch
-// away from its default changes the key; the defaults leave it as it was. A new switch of this
-// kind in the translator belongs here.
-uint64_t CodegenSwitches() {
-	const auto env = [](const char* name) {
-		const char* value = std::getenv(name);
-		return value != nullptr ? value : "";
-	};
-	uint64_t switches = 0;
-	// F16StoreClampEnabled.
-	if (ShaderRecompiler::IR::F16StoreClampEnabled()) switches |= 1u;
-	// PixelQuadDppEnabled (spirvEmitterFlow.cpp).
-	if (env("KYTY_PS_QUAD_DPP")[0] != 0 && env("KYTY_PS_QUAD_DPP")[0] != '0') switches |= 2u;
-	// MovrelLaneBoundsEnabled (ConstantPropagation.cpp).
-	if (env("KYTY_MOVREL_LANE_BOUNDS")[0] == '0') switches |= 4u;
-	// ExecSelectsEnabled (ShaderRecompiler.cpp).
-	if (env("KYTY_EXEC_SELECTS")[0] == '0' || env("KYTY_EXEC_SELECT_ELIM")[0] == '0') {
-		switches |= 8u;
-	}
-	// IndirectFormattedStoresEnabled (ShaderIR.h).
-	if (ShaderRecompiler::IR::IndirectFormattedStoresEnabled()) switches |= 32u;
-	// FiniteBufferDescriptorsEnabled (ShaderIR.h).
-	if (ShaderRecompiler::IR::FiniteBufferDescriptorsEnabled()) switches |= uint64_t {1} << 32u;
-	// F16PackNativeEnabled (ShaderIR.h).
-	if (ShaderRecompiler::IR::F16PackNativeEnabled()) switches |= 16u;
-	// GraphicContext::ComputeWave64HalvesForced.
-	if (env("KYTY_COMPUTE_WAVE64_HALVES")[0] == '1') switches |= 32u;
-	return switches;
-}
-
-uint64_t CodegenSwitchKey() {
-	uint64_t key = CodegenSwitches() * 0x9e3779b97f4a7c15ull;
-	// Ballot guards change the SPIR-V of most modules but are not part of Profile (whose bytes
-	// stay those of stores written without them).
-	constexpr uint64_t BallotGuardsStamp = 0x62616c6c6f740001ull;
-	if (ShaderRecompiler::Spirv::BallotGuardsEnabled()) key ^= BallotGuardsStamp;
-	// The loop iteration limit is a constant in every module with a loop (0: no guard at all).
-	if (const auto limit = ShaderRecompiler::Spirv::LoopIterationLimit();
-	    limit != ShaderRecompiler::Spirv::DefaultLoopIterationLimit) {
-		constexpr uint64_t LoopLimitStamp = 0x6c6f6f706c696d00ull;
-		key ^= LoopLimitStamp ^ (uint64_t {limit} * 0xff51afd7ed558ccdull);
-		key ^= ShaderRecompiler::Spirv::LoopIterationShaderHash() * 0xc2b2ae3d27d4eb4full;
-	}
-	return key;
-}
-
 // What every record depends on besides its own fields; empty when the build is unknown.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	const auto stamp = BuildStamp();
 	if (stamp == 0) {
 		return {};
 	}
-	const uint64_t keyed_stamp =
-	    stamp ^ CodegenSwitchKey() ^ ((StoreFormatVersion - 1) * 0xc2b2ae3d27d4eb4full);
+	const uint64_t keyed_stamp = ShaderStore::KeyedStamp(stamp);
 	Writer header;
 	IoAll(header, keyed_stamp, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
 	return std::move(header.bytes);
 }
 
-// Record fields, shared by writing and reading.
-template <class S, class Key> void IoKey(S& io, Key& key) {
-	auto& [stage, hash, user_data_count, static_state] = key;
-	IoAll(io, stage, hash, user_data_count, static_state);
-}
-
+// Record fields, shared by writing and reading (IoKey: shaderStoreFormat.h).
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle and the SPIR-V report fields come from the SPIR-V; stored programs have no
 	// function code.
 	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, spirv_words,
 	       spirv, stored, specialization_hash, function_code_hash] = stage;
-	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
+	ShaderStore::IoModuleRecord(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
 } // namespace
@@ -199,17 +131,7 @@ template <class S, class Module> void IoModule(S& io, Module& stage) {
 // A store per set of switches: with one file, runs with and without a switch would discard each
 // other's store at every start.
 std::string ShaderStoreVariant() {
-	const auto switches = CodegenSwitches();
-	auto variant = switches == 0 ? std::string {} : fmt::format("-sw{:x}", switches);
-	// A loop iteration limit away from the default (KYTY_SHADER_LOOP_LIMIT) gets its own file too.
-	if (const auto limit = ShaderRecompiler::Spirv::LoopIterationLimit();
-	    limit != ShaderRecompiler::Spirv::DefaultLoopIterationLimit) {
-		variant += fmt::format("-loop{}", limit);
-		if (const auto shader = ShaderRecompiler::Spirv::LoopIterationShaderHash(); shader != 0) {
-			variant += fmt::format("-{:016x}", shader);
-		}
-	}
-	return variant;
+	return ShaderStore::Variant();
 }
 
 bool ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const uint8_t> header,
@@ -1099,9 +1021,9 @@ bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPip
 // The guest code makes the file private to the dump it came from.
 namespace {
 
-enum class RecipeRecord : uint8_t { Code, Variant, Pipeline };
-
-constexpr uint64_t RecipeMagic = 0x3150435259544b59ull; // "YKTYRCP1"
+using ShaderStore::RecipeCodeKey;
+using ShaderStore::RecipeMagic;
+using ShaderStore::RecipeRecord;
 
 bool RecipesEnabled() {
 	static const bool enabled = [] {
@@ -1109,10 +1031,6 @@ bool RecipesEnabled() {
 		return (env == nullptr || env[0] != '0') && !PipelineCache::LazyShaderStore();
 	}();
 	return enabled;
-}
-
-uint64_t RecipeCodeKey(ShaderType stage, uint64_t hash) {
-	return hash ^ (uint64_t {static_cast<uint8_t>(stage)} * 0x9e3779b97f4a7c15ull);
 }
 
 template <class Info> std::vector<uint8_t> InputBytes(const Info* info) {
@@ -1388,10 +1306,9 @@ bool PipelineCache::TranslateRecipe(RecipeJob& job, ReplayedModule& replayed) {
 		// The id CompileModule gives these inputs. Another translator may have given another
 		// one: the module is the one a lookup with these inputs finds all the same, and its id
 		// replaces the recorded ones in the recipes' pipeline keys.
-		Writer inputs;
-		IoAll(inputs, job.key.stage, job.key.hash, job.key.user_data_count, job.key.static_state,
-		      info.bindings.push_data_start_dword, job.specialization);
-		const auto id    = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+		const auto id    = ShaderStore::ModuleId(job.key.stage, job.key.hash, job.key.user_data_count,
+		                                         job.key.static_state,
+		                                         info.bindings.push_data_start_dword, job.specialization);
 		replayed.old_ids = job.other_ids;
 		if (id != job.id) {
 			replayed.old_ids.push_back(job.id);

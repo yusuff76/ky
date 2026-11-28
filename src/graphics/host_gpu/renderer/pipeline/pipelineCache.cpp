@@ -4,6 +4,7 @@
 #include "common/perfSummary.h"
 #include "common/shaderCompileStatus.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderStoreFormat.h"
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "graphics/host_gpu/renderer/pipeline/srtGpuForward.h"
 #include "graphics/host_gpu/renderer/pipeline/materializationMemo.h"
@@ -760,14 +761,12 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	Common::FaultReport::SetThreadActivity(activity);
 
 	// The same inputs give the same module id across runs.
-	// BUMP StoreFormatVersion (pipelineSerialization.cpp) WHEN THIS FORMULA CHANGES: stored
-	// modules and pipeline keys carry these ids, and the store's stamp no longer covers this file.
+	// BUMP StoreFormatVersion (shaderStoreFormat.h, with ModuleId) WHEN THIS FORMULA CHANGES:
+	// stored modules and pipeline keys carry these ids, and the store's stamp no longer covers it.
 	const auto function_code = program.FunctionCode();
-	ShaderRecompiler::IR::Writer inputs;
-	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
-	                            info.bindings.push_data_start_dword, program.specialization);
-	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
-	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	const auto id = ShaderStore::ModuleId(key.stage, key.hash, key.user_data_count, key.static_state,
+	                                      info.bindings.push_data_start_dword,
+	                                      program.specialization, function_code);
 
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
