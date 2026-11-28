@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/bufferProbe.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -462,6 +463,7 @@ public:
 		                               .sequence    = static_cast<uint32_t>(m_sequence)};
 		m_sequence++;
 
+		const GpuTiming::Region        timing(command, GpuTiming::Category::IndirectPrepass);
 		const vk::MemoryBarrier before {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
 		                                .dstAccessMask = vk::AccessFlagBits::eShaderRead};
 		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
@@ -1566,6 +1568,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto record = [=](vk::CommandBuffer command, vk::Pipeline handle) {
 		CsDump::Record(command, dump, false);
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+		const GpuTiming::Region timing(command, GpuTiming::Category::GuestDispatch, cs_hash);
 		const auto crumb = GpuBreadcrumbs::Begin(*graphics, command, 'C', cs_hash);
 		if (!SkipComputeDispatch(cs_hash)) command.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		GpuBreadcrumbs::End(*graphics, command, crumb);
@@ -1587,6 +1590,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 					if ((x | y | z) != 0u) {
 						ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 					}
+					const GpuTiming::Region timing(vk_buffer, GpuTiming::Category::GuestDispatch, cs_hash);
 					const auto crumb = GpuBreadcrumbs::Begin(*graphics, vk_buffer, 'C', cs_hash);
 					vk_buffer.dispatchBase(x, y, z, 1, 1, 1);
 					GpuBreadcrumbs::End(*graphics, vk_buffer, crumb);
@@ -1850,6 +1854,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	                cs_hash  = program.shader_hash](vk::CommandBuffer command, vk::Pipeline handle) {
 		               CsDump::Record(command, dump, false);
 		               command.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+		               const GpuTiming::Region timing(command, GpuTiming::Category::GuestDispatch, cs_hash);
 		               const auto crumb = GpuBreadcrumbs::Begin(*graphics, command, 'C', cs_hash);
 		               if (SkipComputeDispatch(cs_hash)) {
 		               } else if (direct) {

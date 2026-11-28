@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 
 #include <algorithm>
 #include <array>
@@ -260,6 +261,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 
 	m_scheduler.EndRendering();
 	auto                    command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Detile);
 	vk::BufferMemoryBarrier barriers[3] {};
 	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
 	barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
@@ -436,6 +438,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 
 	m_scheduler.EndRendering();
 	auto                    command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Detile);
 	vk::BufferMemoryBarrier barriers[2] {};
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -571,6 +574,7 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderWrite;
 	m_scheduler.EndRendering();
 	auto command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Detile);
 	command.pipelineBarrier(
 	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
 	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 2, barriers, 0, nullptr);
@@ -638,6 +642,7 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	    .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite};
 	m_scheduler.EndRendering();
 	auto command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Detile);
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0, nullptr,
 	                        0, nullptr);

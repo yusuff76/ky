@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 
 #include "common/assert.h"
 #include "common/cpuReplay.h"
@@ -86,7 +87,9 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	GpuTiming::Initialize(graphics);
+}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
@@ -138,10 +141,16 @@ vk::CommandBuffer CommandScheduler::BeginDetached() {
 	vk::CommandBufferBeginInfo begin {};
 	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	RequireVulkanSuccess(m_detached_command.begin(&begin), "begin detached command buffer");
+	if (GpuTiming::Enabled()) {
+		GpuTiming::BeginBuffer(m_detached_command, GpuTiming::BufferKind::Detached);
+	}
 	return m_detached_command;
 }
 
 void CommandScheduler::EndDetached() {
+	if (GpuTiming::Enabled()) {
+		GpuTiming::EndBuffer(m_detached_command);
+	}
 	// Commands the recorder queued for this buffer reach it before it ends.
 	if (Recorder::IsDeferred(static_cast<VkCommandBuffer>(m_detached_command))) {
 		Recorder::Sync(m_detached_command);
@@ -182,6 +191,9 @@ bool CommandScheduler::CanSubmitDetachedWithCurrent() const {
 }
 
 void CommandScheduler::EndDetachedWithCurrent() {
+	if (GpuTiming::Enabled()) {
+		GpuTiming::EndBuffer(m_detached_command);
+	}
 	RequireVulkanSuccess(m_detached_command.end(), "end detached command buffer");
 	const DetachedPrefix prefix {m_detached_command, m_detached_timeline, ++m_detached_value};
 	{
@@ -240,10 +252,16 @@ vk::CommandBuffer CommandScheduler::BeginCopyQueue() {
 	vk::CommandBufferBeginInfo begin {};
 	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	RequireVulkanSuccess(m_copy_command.begin(&begin), "begin copy-queue command buffer");
+	if (GpuTiming::Enabled()) {
+		GpuTiming::BeginBuffer(m_copy_command, GpuTiming::BufferKind::CopyQueue);
+	}
 	return m_copy_command;
 }
 
 void CommandScheduler::EndCopyQueue() {
+	if (GpuTiming::Enabled()) {
+		GpuTiming::EndBuffer(m_copy_command);
+	}
 	if (Recorder::IsDeferred(static_cast<VkCommandBuffer>(m_copy_command))) {
 		Recorder::Sync(m_copy_command);
 	}
@@ -547,6 +565,9 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
+	if (GpuTiming::Enabled()) {
+		GpuTiming::BeginBuffer(m_command.m_buffer, GpuTiming::BufferKind::Main);
+	}
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -665,12 +686,18 @@ uint64_t CommandScheduler::SubmitWith(SubmitInfo submit, const DetachedPrefix* p
 	buffers.reserve(m_segments.size() + 1);
 	for (const auto& segment: m_segments) {
 		segment.tail(segment.buffer);
+		if (GpuTiming::Enabled()) {
+			GpuTiming::EndBuffer(segment.buffer);
+		}
 		buffers.push_back(segment.buffer);
 	}
 	m_segments.clear();
 	// One host-read barrier per submission is enough: it covers every segment's writes once
 	// they are ordered above, instead of one barrier per (often empty) segment.
 	host_barrier(m_command.m_buffer);
+	if (GpuTiming::Enabled()) {
+		GpuTiming::EndBuffer(m_command.m_buffer);
+	}
 	buffers.push_back(m_command.m_buffer);
 	m_command.m_barriers.Reset();
 	auto& graphics = m_graphics;

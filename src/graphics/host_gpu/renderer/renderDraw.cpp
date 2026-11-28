@@ -1,6 +1,7 @@
 #include "graphics/guest_gpu/command_processor/psviOracle.h"
 #include "graphics/psviGold.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
@@ -882,6 +883,7 @@ private:
 		                            vk::PipelineStageFlagBits::eTransfer,
 		                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0,
 		                        nullptr, 0, nullptr);
+		const GpuTiming::Region timing(command, GpuTiming::Category::IndirectPrepass);
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pipeline);
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(address),
 		                      &address);
@@ -1363,6 +1365,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
 		buffer.EndRendering();
 		const auto command = buffer.Handle();
+		const GpuTiming::Region gpu_timing(command, GpuTiming::Category::ImageCopy);
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 		               {}, command);
 		destination.Transit(vk::ImageLayout::eTransferDstOptimal,
@@ -1768,6 +1771,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                     count_offset = count_buffer.second](vk::CommandBuffer command,
 	                                                        vk::Pipeline      handle) {
 		command.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+		const GpuTiming::Region timing(command, GpuTiming::Category::GuestDraw,
+		                               ps_hash != 0 ? ps_hash : vs_hash);
 		const auto crumb = GpuBreadcrumbs::Begin(*graphics, command, 'D', vs_hash, ps_hash);
 		if (mesh_task) {
 			command.drawMeshTasksEXT(emit.indirect.count, 1, 1);

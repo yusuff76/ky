@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -619,6 +620,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas, uint64_t shader_hash) {
 
 	m_scheduler.EndRendering();
 	const auto command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::RayTracing);
 	Barrier(command);
 	const Context header {.valid = 1, .structure = top.structure.address};
 	command.updateBuffer(m_state->Handle(), 0, sizeof(header), &header);

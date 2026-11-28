@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "kernel/memory.h"
 
 #include <chrono>
@@ -139,6 +140,7 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
 		m_scheduler.EndRendering();
 		const auto command = m_scheduler.Current().Handle();
+		const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Upload);
 		vk::BufferMemoryBarrier2 before {};
 		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 		before.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
@@ -377,6 +379,7 @@ void BufferCache::DownloadParts(std::vector<DownloadPart>& parts, uint64_t total
 	const auto download_handle = download.buffer->Handle();
 	const auto download_offset = download.offset;
 	const auto record = [&parts, download_handle, download_offset, total_size](vk::CommandBuffer native) {
+		const GpuTiming::Region gpu_timing(native, GpuTiming::Category::Readback);
 		// One barrier for all source buffers, then their copies, then one barrier for the bytes
 		// the host reads.
 		std::vector<vk::BufferMemoryBarrier> before(parts.size());
@@ -1931,6 +1934,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto              native = command.Handle();
+	const GpuTiming::Region gpu_timing(native, GpuTiming::Category::Upload);
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
 		                 vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
@@ -2759,6 +2763,7 @@ void BufferCache::RecordMirrorCopies() {
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto native = command.Handle();
+	const GpuTiming::Region gpu_timing(native, GpuTiming::Category::Readback);
 	// Every earlier write of the command buffer, and the earlier copies into the mirror slots.
 	vk::MemoryBarrier before {};
 	before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
@@ -2817,6 +2822,7 @@ void BufferCache::RecordGpuWordCopies(vk::Buffer dst, std::span<const GpuWordCop
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto native = command.Handle();
+	const GpuTiming::Region gpu_timing(native, GpuTiming::Category::Readback);
 	// Every earlier write (shaders, transfers) before the copies read; the destination was
 	// written by the host before submission.
 	vk::MemoryBarrier before {};

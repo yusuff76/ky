@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -1685,6 +1686,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
 				}
 				const auto command = m_scheduler.Current().Handle();
+				const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Clear);
 				const auto area    = BeginColorRendering(image, view.format, view.base_level,
 				                                         image_first, count, nullptr, command);
 				vk::ClearRect rect {.rect = area, .layerCount = 1};
@@ -2350,6 +2352,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		native_range.baseArrayLayer = 0;
 		native_range.layerCount     = 1;
 	}
+	const GpuTiming::Region gpu_timing(command.Handle(), GpuTiming::Category::Clear);
 	if (range.aspectMask == vk::ImageAspectFlagBits::eColor) {
 		command.Handle().clearColorImage(image.backing.image, UnifiedLayouts::TransferDst(),
 		                                 &clear.color, 1, &native_range);

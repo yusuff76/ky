@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/renderFix.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 
 #include <algorithm>
 #include <array>
@@ -396,6 +397,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::ImageCopy);
 
 	const ImageSubresourceRange range {read_desc.view_info.base_level, 1,
 	                                  read_desc.view_info.base_layer,

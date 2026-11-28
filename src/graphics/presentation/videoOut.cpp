@@ -9,6 +9,7 @@
 #include "common/nullBackend.h"
 #include "common/perfSummary.h"
 #include "common/profiler.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/frameCapture.h"
@@ -1001,6 +1002,9 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
 	Common::PerfSummary::Add(Common::PerfSummary::Counter::Flips);
+	if (Graphics::GpuTiming::Enabled()) {
+		Graphics::GpuTiming::NoteFlip();
+	}
 	Graphics::WaitDiag::NoteFramePresented();
 	{
 		// One line when a frame first holds 500 draws or more (the game's world has started

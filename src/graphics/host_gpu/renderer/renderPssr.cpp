@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/shader/shaderBindings.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,7 @@ RenderExecutor::~RenderExecutor() {
 
 bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& request,
                              Dlss::Inputs& inputs) {
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Upscaler);
 	const auto release = [&](std::unique_ptr<Upscaler::Feature>& feature) {
 		if (feature != nullptr) {
 			m_context.GetCommandScheduler().DeferRelease(
@@ -189,6 +191,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Upscaler);
 	const auto range   = [](const ImageViewInfo& view) {
 		return ImageSubresourceRange {view.base_level, 1, view.base_layer, 1};
 	};

@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/image/unifiedLayouts.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -308,6 +309,7 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	dependency.imageMemoryBarrierCount  = static_cast<uint32_t>(image_barriers.size());
 	dependency.pImageMemoryBarriers     = image_barriers.data();
 	auto command                        = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Upload);
 	command.pipelineBarrier2(dependency);
 	command.copyBufferToImage(buffer, backing.image, UnifiedLayouts::TransferDst(),
 	                          static_cast<uint32_t>(copies.size()), copies.data());
@@ -346,6 +348,7 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	dependency.imageMemoryBarrierCount  = static_cast<uint32_t>(image_barriers.size());
 	dependency.pImageMemoryBarriers     = image_barriers.data();
 	auto command                        = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::Readback);
 	command.pipelineBarrier2(dependency);
 	command.copyImageToBuffer(backing.image, UnifiedLayouts::TransferSrc(), buffer,
 	                          static_cast<uint32_t>(copies.size()), copies.data());
@@ -428,6 +431,7 @@ void Image::CopyImage(Image& source) {
 		}
 	}
 	auto command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::ImageCopy);
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
@@ -467,6 +471,7 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 
 	m_scheduler.EndRendering();
 	auto command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::ImageCopy);
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 	               resolved_source_range, command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
@@ -532,6 +537,7 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 	dependency.bufferMemoryBarrierCount = 1;
 	dependency.pBufferMemoryBarriers    = &barrier;
 	auto command                        = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::ImageCopy);
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
@@ -622,6 +628,7 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 		copy.extent         = {width, height, depth};
 	}
 	auto command = m_scheduler.Current().Handle();
+	const GpuTiming::Region gpu_timing(command, GpuTiming::Category::ImageCopy);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
