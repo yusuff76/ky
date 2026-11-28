@@ -438,6 +438,11 @@ list(APPEND check_headers
 	${KYTY_SOURCE_DIR}
 )
 
+# The shader translator as a library (kyty_shader_objects, kyty_shader, C ABI): takes the
+# translator sources out of kyty_emulator_src; the emulator links its objects.
+include("${KYTY_SOURCE_DIR}/graphics/shader_capi/kyty_shader.cmake")
+list(APPEND kyty_emulator_link_libraries kyty_shader_objects)
+
 function(add_kyty_full_emulator_test target source)
 	add_executable(${target} EXCLUDE_FROM_ALL ${source} ${kyty_emulator_src})
 	target_link_libraries(${target} ${kyty_emulator_link_libraries})

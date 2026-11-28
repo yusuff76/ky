@@ -1,0 +1,6 @@
+{
+	global:
+		kyty_shader_*;
+	local:
+		*;
+};

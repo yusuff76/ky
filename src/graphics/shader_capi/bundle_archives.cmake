@@ -1,0 +1,18 @@
+# cmake -DAR=<ar> -DOUTPUT=<archive> -DINPUTS=<a;b;...> [-DMSVC_LIB=TRUE] -P bundle_archives.cmake
+# Merges static archives into one (GNU/LLVM ar MRI script; llvm-lib /OUT on clang-cl).
+file(REMOVE "${OUTPUT}")
+if(MSVC_LIB)
+	execute_process(COMMAND "${AR}" "/OUT:${OUTPUT}" ${INPUTS} RESULT_VARIABLE result)
+else()
+	set(script "CREATE ${OUTPUT}\n")
+	foreach(input IN LISTS INPUTS)
+		string(APPEND script "ADDLIB ${input}\n")
+	endforeach()
+	string(APPEND script "SAVE\nEND\n")
+	file(WRITE "${OUTPUT}.mri" "${script}")
+	execute_process(COMMAND "${AR}" -M INPUT_FILE "${OUTPUT}.mri" RESULT_VARIABLE result)
+	file(REMOVE "${OUTPUT}.mri")
+endif()
+if(NOT result EQUAL 0)
+	message(FATAL_ERROR "bundling ${OUTPUT} failed (${result})")
+endif()
