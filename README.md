@@ -13,9 +13,17 @@ This branch documents that particular combination. The CPU and GPU need differen
 | First frame | The character and environment rendered. Sustained playable FPS, a complete playthrough and consistently smooth audio are still unverified. |
 | Caching | A later launch reused hundreds of graphics pipelines. After enabling the separate shader cache and restarting, the emulator also wrote translated shaders to disk. |
 
-The local integration included selected changes from Molier’s pull requests. This public branch starts from Flo’s upstream source. The observations above describe the local integration and provide a comparison point for testing this branch.
+This branch includes the local Molier integration and Windows launcher, merged with Flo's newer upstream changes. The first-scene observation was made in the local build before that merge.
 
 ## Try the Windows configuration
+
+The Windows launch scripts live in [tools/windows-local](tools/windows-local). Run the commands below in that directory. Place your own game copy there under `game` and install the startup menu helper before launching. The launcher keeps saves, logs and caches under that directory. Its GPU index and CPU limit reflect the test configuration. Adjust them for a different machine.
+
+```batch
+Build.cmd
+RunLimited.cmd python -m pip install --only-binary=:all: --target runtime/menu-tools windows-capture==2.0.1
+Launch.cmd
+```
 
 Build the Windows release using the upstream instructions below. Use game files you obtained yourself and keep a separate working directory for this build’s caches and saves. From that directory, the following PowerShell example starts the emulator. Replace the two example paths with your own.
 
