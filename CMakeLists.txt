@@ -927,6 +927,10 @@ if(BUILD_TESTING)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
 	add_test(NAME materialization_memo COMMAND $<TARGET_FILE:materialization_memo_tests>)
 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
+	add_test(NAME resource_tracking_finite_buffer_descriptors
+		COMMAND $<TARGET_FILE:resource_tracking_tests> --finite-buffer-descriptors-only)
+	add_test(NAME resource_tracking_finite_buffer_descriptors_off
+		COMMAND $<TARGET_FILE:resource_tracking_tests> --finite-buffer-descriptors-off-only)
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
 	add_test(NAME win_read_efault COMMAND $<TARGET_FILE:win_read_efault_tests>)
