@@ -75,6 +75,10 @@ struct Window {
 	uint64_t dropped      = 0;
 	uint64_t ops_on       = 0; // Buffers recorded with per-op marks on / off.
 	uint64_t ops_off      = 0;
+	// Region durations by group (guest draw, guest dispatch, named emulator work, emu_other) and
+	// size (<5 us, <20 us, <100 us, <1 ms, more): time and count.
+	std::array<std::array<uint64_t, 5>, 4> hist_ticks {};
+	std::array<std::array<uint64_t, 5>, 4> hist_count {};
 };
 
 GraphicContext*         g_graphics = nullptr;
@@ -87,6 +91,8 @@ std::array<bool, static_cast<size_t>(Queue::Count)> g_queue_ok {};
 uint64_t                g_mask   = ~uint64_t {0};
 double                  g_period = 1.0; // Nanoseconds per tick.
 double                  g_report_seconds = 5.0;
+double                  g_total_from     = 70.0; // KYTY_GPU_TIMING_TOTAL_FROM: seconds after start.
+std::array<uint64_t, 4> g_hist_edges {};         // Ticks of 5 us, 20 us, 100 us, 1 ms.
 
 std::vector<Chunk*>                           g_chunks; // All of them (freed at shutdown).
 std::array<std::vector<Chunk*>, 2>            g_free;   // [0] main size, [1] small size.
@@ -265,6 +271,16 @@ bool Resolve(Chunk& chunk) {
 		w.category_ticks[category] += delta;
 		if (i != 0) {
 			w.category_ops[category]++;
+			const size_t group  = op.category == Category::GuestDraw       ? 0
+			                      : op.category == Category::GuestDispatch ? 1
+			                      : op.category == Category::EmuOther      ? 3
+			                                                               : 2;
+			size_t       bucket = 0;
+			while (bucket < g_hist_edges.size() && delta >= g_hist_edges[bucket]) {
+				bucket++;
+			}
+			w.hist_ticks[group][bucket] += delta;
+			w.hist_count[group][bucket]++;
 		}
 		if (op.category == Category::GuestDraw || op.category == Category::GuestDispatch) {
 			auto& program = w.programs[op.hash];
@@ -365,7 +381,56 @@ void Report(double seconds, uint64_t frames, double t) {
 		    p.count != 0 ? static_cast<double>(p.ticks) * g_period / 1e3 / static_cast<double>(p.count) : 0.0,
 		    name != g_names.end() ? name->second : std::string("?"));
 	}
-	std::fprintf(stdout, "%s\n%s\n%s", line.c_str(), cat.c_str(), toplines.c_str());
+	static constexpr std::array<const char*, 4> GroupNames {"guest_draw", "guest_disp", "emu_named", "emu_other"};
+	static constexpr std::array<const char*, 5> BucketNames {"<5us", "5-20us", "20-100us", "0.1-1ms", ">1ms"};
+	std::string hist = fmt::format("[gpu-time-hist] t={:.0f} (ms/f, regions/f)", t);
+	for (size_t g = 0; g < GroupNames.size(); g++) {
+		hist += fmt::format(" | {}", GroupNames[g]);
+		for (size_t b = 0; b < BucketNames.size(); b++) {
+			hist += fmt::format(" {}={:.2f}/{:.0f}", BucketNames[b], ms(w.hist_ticks[g][b]),
+			                    static_cast<double>(w.hist_count[g][b]) / f);
+		}
+	}
+	// Totals over the windows with per-op marks on, from KYTY_GPU_TIMING_TOTAL_FROM seconds on.
+	static std::unordered_map<uint64_t, Program> total_programs;
+	static std::array<uint64_t, static_cast<size_t>(Category::Count)> total_categories {};
+	static uint64_t total_frames = 0;
+	std::string     totals;
+	if (t >= g_total_from && w.ops_off == 0 && w.ops_on != 0 && frames != 0) {
+		total_frames += frames;
+		for (const auto& [hash, p]: w.programs) {
+			auto& q = total_programs[hash];
+			q.ticks += p.ticks;
+			q.count += p.count;
+			q.category = p.category;
+		}
+		for (size_t c = 0; c < total_categories.size(); c++) {
+			total_categories[c] += w.category_ticks[c];
+		}
+		const double tf  = static_cast<double>(total_frames);
+		const auto   tms = [&](uint64_t ticks) { return static_cast<double>(ticks) * g_period / 1e6 / tf; };
+		totals = fmt::format("[gpu-time-total] t={:.0f} frames={} (ms/f since t={:.0f}, ops on)", t, total_frames,
+		                     g_total_from);
+		for (size_t c = 0; c < CategoryNames.size(); c++) {
+			totals += fmt::format(" {}={:.2f}", CategoryNames[c], tms(total_categories[c]));
+		}
+		totals += "\n";
+		std::vector<std::pair<uint64_t, Program>> all(total_programs.begin(), total_programs.end());
+		const size_t                              m = std::min<size_t>(all.size(), 20);
+		std::partial_sort(all.begin(), all.begin() + static_cast<ptrdiff_t>(m), all.end(),
+		                  [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
+		for (size_t i = 0; i < m; i++) {
+			const auto& [hash, p] = all[i];
+			const auto  name      = g_names.find(hash);
+			totals += fmt::format(
+			    "[gpu-time-total-top] t={:.0f} #{} {:016x} {} {:.2f} ms/f n={:.1f}/f avg={:.1f}us {}\n", t, i + 1, hash,
+			    p.category == Category::GuestDraw ? "draw" : "disp", tms(p.ticks), static_cast<double>(p.count) / tf,
+			    p.count != 0 ? static_cast<double>(p.ticks) * g_period / 1e3 / static_cast<double>(p.count) : 0.0,
+			    name != g_names.end() ? name->second : std::string("?"));
+		}
+	}
+	std::fprintf(stdout, "%s\n%s\n%s\n%s%s", line.c_str(), cat.c_str(), hist.c_str(), toplines.c_str(),
+	             totals.c_str());
 	std::fflush(stdout);
 	g_window = Window {};
 }
@@ -463,6 +528,12 @@ void Initialize(GraphicContext& graphics) {
 	if (const char* text = std::getenv("KYTY_GPU_TIMING_PERIOD"); text != nullptr) {
 		g_report_seconds = std::max(1.0, std::atof(text));
 	}
+	if (const char* text = std::getenv("KYTY_GPU_TIMING_TOTAL_FROM"); text != nullptr) {
+		g_total_from = std::atof(text);
+	}
+	const double us = 1000.0 / period;
+	g_hist_edges    = {static_cast<uint64_t>(5 * us), static_cast<uint64_t>(20 * us),
+	                   static_cast<uint64_t>(100 * us), static_cast<uint64_t>(1000 * us)};
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "GPU timing: on (timestamp period {:.3f} ns, {} valid bits, host query reset {}, copy queue {})\n",
 	    period, bits, g_host_reset ? "yes" : "no",
