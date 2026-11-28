@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderStoreFailureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderStoreFormat.h"
 #include "graphics/shader/rectListShader.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
@@ -238,6 +239,11 @@ struct kyty_shader_blob {
 struct PlanHolder {
 	IR::ResourcePlan plan;
 	uint64_t         serial = 0; // Unique per plan object: walk scratches re-prepare on change.
+	// C views of plan.info's resources (kyty_shader_plan_buffers/_images), built on first use.
+	std::once_flag                            views_once;
+	std::vector<kyty_shader_buffer_resource>  buffers;
+	std::vector<kyty_shader_image_resource>   images;
+	std::vector<kyty_shader_sampler_resource> samplers;
 };
 
 namespace {
@@ -289,6 +295,73 @@ struct kyty_shader_program {
 	}
 };
 
+// C views of a ShaderInfo's resources (modules: after specialization; plans: as translated).
+void BuildResourceViews(const IR::ShaderInfo& i, std::vector<kyty_shader_buffer_resource>& buffers,
+                        std::vector<kyty_shader_image_resource>& images,
+                        std::vector<kyty_shader_sampler_resource>& samplers) {
+	const auto list = [](const std::vector<uint32_t>& v) { return v.empty() ? nullptr : v.data(); };
+	for (const auto& b: i.buffers) {
+		buffers.push_back({b.source, b.descriptor_index, b.first_use_pc, b.max_byte_extent,
+		                   b.packed_stride, static_cast<uint32_t>(b.descriptor_format),
+		                   b.descriptor_swizzle,
+		                   (b.read ? KYTY_SHADER_BUFFER_READ : 0u) |
+		                       (b.written ? KYTY_SHADER_BUFFER_WRITTEN : 0u) |
+		                       (b.atomic ? KYTY_SHADER_BUFFER_ATOMIC : 0u) |
+		                       (b.formatted ? KYTY_SHADER_BUFFER_FORMATTED : 0u) |
+		                       (b.scalar ? KYTY_SHADER_BUFFER_SCALAR : 0u) |
+		                       (b.live ? KYTY_SHADER_BUFFER_LIVE : 0u) |
+		                       (b.raw ? KYTY_SHADER_BUFFER_RAW : 0u) |
+		                       (b.heap_rows ? KYTY_SHADER_BUFFER_HEAP_ROWS : 0u),
+		                   b.indirect_root, b.indirect_mapping_offset,
+		                   b.indirect_search_iterations,
+		                   static_cast<uint32_t>(b.indirect_resources.size()),
+		                   list(b.indirect_resources)});
+	}
+	for (const auto& m: i.images) {
+		const auto kind = IR::DescriptorBindingForImage(m);
+		kyty_shader_image_resource r {};
+		r.source            = m.source;
+		r.descriptor_index  = m.descriptor_index;
+		r.first_use_pc      = m.first_use_pc;
+		r.resource_class    = static_cast<uint32_t>(m.resource_class);
+		r.numeric_class     = static_cast<uint32_t>(m.numeric_class);
+		r.dimension         = static_cast<uint32_t>(m.dimension);
+		r.mip_mode          = static_cast<uint32_t>(m.mip_mode);
+		r.mip_count         = m.mip_count;
+		r.conversion_format = static_cast<uint32_t>(m.conversion_format);
+		r.shader_swizzle    = m.shader_swizzle;
+		r.srgb_decode       = static_cast<uint32_t>(m.srgb_decode);
+		r.flags = (m.read ? KYTY_SHADER_IMAGE_READ : 0u) | (m.written ? KYTY_SHADER_IMAGE_WRITTEN : 0u) |
+		          (m.atomic ? KYTY_SHADER_IMAGE_ATOMIC : 0u) |
+		          (m.atomic64 ? KYTY_SHADER_IMAGE_ATOMIC64 : 0u) |
+		          (m.unfiltered_access_only ? KYTY_SHADER_IMAGE_UNFILTERED_ACCESS_ONLY : 0u) |
+		          (m.sample_access_only ? KYTY_SHADER_IMAGE_SAMPLE_ACCESS_ONLY : 0u) |
+		          (m.depth_compare ? KYTY_SHADER_IMAGE_DEPTH_COMPARE : 0u) |
+		          (m.skip_degamma ? KYTY_SHADER_IMAGE_SKIP_DEGAMMA : 0u) |
+		          (m.cube ? KYTY_SHADER_IMAGE_CUBE : 0u) | (m.r128 ? KYTY_SHADER_IMAGE_R128 : 0u) |
+		          (m.heap ? KYTY_SHADER_IMAGE_HEAP : 0u) |
+		          (m.clamp_half_float ? KYTY_SHADER_IMAGE_CLAMP_HALF_FLOAT : 0u);
+		r.binding_kind               = kind ? static_cast<uint32_t>(*kind) : UINT32_MAX;
+		r.indirect_root              = m.indirect_root;
+		r.indirect_mapping_offset    = m.indirect_mapping_offset;
+		r.indirect_search_iterations = m.indirect_search_iterations;
+		r.indirect_resource_count    = static_cast<uint32_t>(m.indirect_resources.size());
+		r.indirect_resources         = list(m.indirect_resources);
+		images.push_back(r);
+	}
+	for (const auto& s: i.samplers) {
+		samplers.push_back({s.source, s.first_use_pc, s.snapshot_index,
+		                    (s.force_point_filtering ? KYTY_SHADER_SAMPLER_FORCE_POINT_FILTERING : 0u) |
+		                        (s.depth_compare ? KYTY_SHADER_SAMPLER_DEPTH_COMPARE : 0u) |
+		                        (s.integer_border ? KYTY_SHADER_SAMPLER_INTEGER_BORDER : 0u) |
+		                        (s.gather_lod ? KYTY_SHADER_SAMPLER_GATHER_LOD : 0u),
+		                    s.indirect_root, s.indirect_mapping_offset,
+		                    s.indirect_search_iterations,
+		                    static_cast<uint32_t>(s.indirect_resources.size()),
+		                    list(s.indirect_resources)});
+	}
+}
+
 struct kyty_shader_module {
 	uint64_t                        id = 0;
 	std::vector<uint32_t>           spirv;
@@ -311,66 +384,7 @@ struct kyty_shader_module {
 		const auto  list    = [](const std::vector<uint32_t>& v) {
             return v.empty() ? nullptr : v.data();
 		};
-		for (const auto& b: i.buffers) {
-			buffers.push_back({b.source, b.descriptor_index, b.first_use_pc, b.max_byte_extent,
-			                   b.packed_stride, static_cast<uint32_t>(b.descriptor_format),
-			                   b.descriptor_swizzle,
-			                   (b.read ? KYTY_SHADER_BUFFER_READ : 0u) |
-			                       (b.written ? KYTY_SHADER_BUFFER_WRITTEN : 0u) |
-			                       (b.atomic ? KYTY_SHADER_BUFFER_ATOMIC : 0u) |
-			                       (b.formatted ? KYTY_SHADER_BUFFER_FORMATTED : 0u) |
-			                       (b.scalar ? KYTY_SHADER_BUFFER_SCALAR : 0u) |
-			                       (b.live ? KYTY_SHADER_BUFFER_LIVE : 0u) |
-			                       (b.raw ? KYTY_SHADER_BUFFER_RAW : 0u) |
-			                       (b.heap_rows ? KYTY_SHADER_BUFFER_HEAP_ROWS : 0u),
-			                   b.indirect_root, b.indirect_mapping_offset,
-			                   b.indirect_search_iterations,
-			                   static_cast<uint32_t>(b.indirect_resources.size()),
-			                   list(b.indirect_resources)});
-		}
-		for (const auto& m: i.images) {
-			const auto kind = IR::DescriptorBindingForImage(m);
-			kyty_shader_image_resource r {};
-			r.source            = m.source;
-			r.descriptor_index  = m.descriptor_index;
-			r.first_use_pc      = m.first_use_pc;
-			r.resource_class    = static_cast<uint32_t>(m.resource_class);
-			r.numeric_class     = static_cast<uint32_t>(m.numeric_class);
-			r.dimension         = static_cast<uint32_t>(m.dimension);
-			r.mip_mode          = static_cast<uint32_t>(m.mip_mode);
-			r.mip_count         = m.mip_count;
-			r.conversion_format = static_cast<uint32_t>(m.conversion_format);
-			r.shader_swizzle    = m.shader_swizzle;
-			r.srgb_decode       = static_cast<uint32_t>(m.srgb_decode);
-			r.flags = (m.read ? KYTY_SHADER_IMAGE_READ : 0u) | (m.written ? KYTY_SHADER_IMAGE_WRITTEN : 0u) |
-			          (m.atomic ? KYTY_SHADER_IMAGE_ATOMIC : 0u) |
-			          (m.atomic64 ? KYTY_SHADER_IMAGE_ATOMIC64 : 0u) |
-			          (m.unfiltered_access_only ? KYTY_SHADER_IMAGE_UNFILTERED_ACCESS_ONLY : 0u) |
-			          (m.sample_access_only ? KYTY_SHADER_IMAGE_SAMPLE_ACCESS_ONLY : 0u) |
-			          (m.depth_compare ? KYTY_SHADER_IMAGE_DEPTH_COMPARE : 0u) |
-			          (m.skip_degamma ? KYTY_SHADER_IMAGE_SKIP_DEGAMMA : 0u) |
-			          (m.cube ? KYTY_SHADER_IMAGE_CUBE : 0u) | (m.r128 ? KYTY_SHADER_IMAGE_R128 : 0u) |
-			          (m.heap ? KYTY_SHADER_IMAGE_HEAP : 0u) |
-			          (m.clamp_half_float ? KYTY_SHADER_IMAGE_CLAMP_HALF_FLOAT : 0u);
-			r.binding_kind               = kind ? static_cast<uint32_t>(*kind) : UINT32_MAX;
-			r.indirect_root              = m.indirect_root;
-			r.indirect_mapping_offset    = m.indirect_mapping_offset;
-			r.indirect_search_iterations = m.indirect_search_iterations;
-			r.indirect_resource_count    = static_cast<uint32_t>(m.indirect_resources.size());
-			r.indirect_resources         = list(m.indirect_resources);
-			images.push_back(r);
-		}
-		for (const auto& s: i.samplers) {
-			samplers.push_back({s.source, s.first_use_pc, s.snapshot_index,
-			                    (s.force_point_filtering ? KYTY_SHADER_SAMPLER_FORCE_POINT_FILTERING : 0u) |
-			                        (s.depth_compare ? KYTY_SHADER_SAMPLER_DEPTH_COMPARE : 0u) |
-			                        (s.integer_border ? KYTY_SHADER_SAMPLER_INTEGER_BORDER : 0u) |
-			                        (s.gather_lod ? KYTY_SHADER_SAMPLER_GATHER_LOD : 0u),
-			                    s.indirect_root, s.indirect_mapping_offset,
-			                    s.indirect_search_iterations,
-			                    static_cast<uint32_t>(s.indirect_resources.size()),
-			                    list(s.indirect_resources)});
-		}
+		BuildResourceViews(i, buffers, images, samplers);
 		for (const auto& p: i.sampled_pairs) pairs.push_back({p.image, p.sampler, p.first_use_pc});
 		for (const auto& p: rect_parameters) {
 			rects.push_back({p.input_location, p.output_location, static_cast<uint8_t>(p.flat), {}});
@@ -723,6 +737,22 @@ const uint32_t* PairsOf(const kyty_shader_module* m,
 
 extern "C" {
 
+const kyty_shader_buffer_resource* kyty_shader_plan_buffers(const kyty_shader_plan* plan, uint32_t* count) {
+	if (count != nullptr) *count = 0;
+	if (plan == nullptr || plan->holder == nullptr) return nullptr;
+	auto& h = *plan->holder;
+	std::call_once(h.views_once, [&] { BuildResourceViews(h.plan.info, h.buffers, h.images, h.samplers); });
+	if (count != nullptr) *count = static_cast<uint32_t>(h.buffers.size());
+	return h.buffers.empty() ? nullptr : h.buffers.data();
+}
+const kyty_shader_image_resource* kyty_shader_plan_images(const kyty_shader_plan* plan, uint32_t* count) {
+	if (count != nullptr) *count = 0;
+	if (plan == nullptr || plan->holder == nullptr) return nullptr;
+	auto& h = *plan->holder;
+	std::call_once(h.views_once, [&] { BuildResourceViews(h.plan.info, h.buffers, h.images, h.samplers); });
+	if (count != nullptr) *count = static_cast<uint32_t>(h.images.size());
+	return h.images.empty() ? nullptr : h.images.data();
+}
 const kyty_shader_buffer_resource* kyty_shader_module_buffers(const kyty_shader_module* m, uint32_t* count) {
 	return ListOf(m, &kyty_shader_module::buffers, count);
 }
@@ -1145,6 +1175,18 @@ uint32_t kyty_shader_image_heap_kind(uint32_t root_key, kyty_shader_descriptor* 
 	const auto kind = IR::ImageHeapKind(IR::ImageHeapResource(root, 0u), v);
 	std::memcpy(value, &v, sizeof(v));
 	return kind;
+}
+
+uint32_t kyty_shader_vertex_fetch_format(uint32_t raw_format) {
+	// Same expression as kVertexFetchFormats (graphics/shader/shader.cpp, BuildStageStaticKey).
+	if (raw_format >= 128u) return 0u;
+	const auto format = ShaderRecompiler::Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(raw_format));
+	auto       type   = ShaderRecompiler::Format::ComponentType::Float;
+	if (format.type == ShaderRecompiler::Format::ComponentType::Uint ||
+	    format.type == ShaderRecompiler::Format::ComponentType::Sint) {
+		type = format.type;
+	}
+	return static_cast<uint8_t>(format.component_count | static_cast<uint32_t>(type) << 3u);
 }
 
 uint32_t kyty_shader_walker_fault_load_length(uint64_t rip) {

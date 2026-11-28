@@ -358,6 +358,12 @@ typedef struct kyty_shader_image_heap_request {
  * upper 4 dwords zero for r128 roots). Pure function of its inputs; any thread. Returns 0 for an
  * invalid root_key. */
 KYTY_SHADER_API uint32_t kyty_shader_image_heap_kind(uint32_t root_key, kyty_shader_descriptor* value);
+
+/* ABI 1.1: what a vertex module depends on of a raw buffer format (the program key's per-attribute
+ * format word, the emulator's kVertexFetchFormats): component count | component type << 3, the
+ * type being Format::ComponentType for Uint and Sint and Float otherwise; 0 for formats outside
+ * 0..127 or unknown ones. Pure; any thread. */
+KYTY_SHADER_API uint32_t kyty_shader_vertex_fetch_format(uint32_t raw_format);
 /* IR::ImageHeapView. kinds must stay valid until the walk call returns. */
 typedef struct kyty_shader_image_heap_view {
 	uint64_t                      slots;      /* device address of one slot word per heap dword */
@@ -705,6 +711,13 @@ typedef struct kyty_shader_rect_parameter {
 KYTY_SHADER_API kyty_shader_status kyty_shader_module_get_info(const kyty_shader_module* module,
                                                                kyty_shader_module_info* out);
 KYTY_SHADER_API const kyty_shader_buffer_resource*  kyty_shader_module_buffers(const kyty_shader_module* module, uint32_t* count);
+/* ABI 1.1: the same views of a plan's resources as translated (before specialization), in the
+ * walk's resource index order for the first *count resources: what each buffer/image root is
+ * accessed for (KYTY_SHADER_BUFFER_READ/WRITTEN/ATOMIC, KYTY_SHADER_IMAGE_*); resources a walk
+ * appends (indirect candidates, heap kinds) take their indirect_root's access. Valid while the
+ * plan lives. Thread-safe. */
+KYTY_SHADER_API const kyty_shader_buffer_resource* kyty_shader_plan_buffers(const kyty_shader_plan* plan, uint32_t* count);
+KYTY_SHADER_API const kyty_shader_image_resource*  kyty_shader_plan_images(const kyty_shader_plan* plan, uint32_t* count);
 KYTY_SHADER_API const kyty_shader_image_resource*   kyty_shader_module_images(const kyty_shader_module* module, uint32_t* count);
 KYTY_SHADER_API const kyty_shader_sampler_resource* kyty_shader_module_samplers(const kyty_shader_module* module, uint32_t* count);
 KYTY_SHADER_API const kyty_shader_sampled_pair*     kyty_shader_module_sampled_pairs(const kyty_shader_module* module, uint32_t* count);
