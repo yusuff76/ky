@@ -22,5 +22,5 @@ set "KYTY_SUBGROUP_STAGE_SIZE=1"
 set "KYTY_DISPATCH_LIMITS=1"
 set "KYTY_RECIPE_THREADS=2"
 set "KYTY_STORE_DECODE_THREADS=2"
-call "..\RunLimited.cmd" "..\build\kyty_emulator.exe" --game "..\game" --amd-cpu --redzone --no-splash --gpu 2 --shader-cache --precompile-threads 12 >"..\logs\game.txt" 2>&1
+call "..\RunLimited.cmd" python -B "..\launch_game.py" --game "..\game" --amd-cpu --redzone --no-splash --gpu 2 --shader-cache --precompile-threads 12 >"..\logs\game.txt" 2>&1
 exit /b %errorlevel%
