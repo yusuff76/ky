@@ -7769,6 +7769,273 @@ void TestGpuSelectedFormattedRecordStore() {
   }
 }
 
+void TestGpuSelectedWritesOff() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  {
+    Fixture f;
+    auto* entry = f.block;
+    auto* alternate = f.AddBlock();
+    auto* merge = f.AddBlock();
+    entry->AddBranch(alternate);
+    entry->AddBranch(merge);
+    alternate->AddBranch(merge);
+    entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                         .true_block = alternate, .false_block = merge};
+    alternate->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+    merge->terminator.kind = CFG::TerminatorKind::Return;
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < words.size(); ++word) {
+      auto& phi = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      phi.AddPhiOperand(entry, Value(0x1000u + word));
+      phi.AddPhiOperand(alternate, Value(0x3000u + word));
+      words[word] = Value(&phi);
+    }
+    f.block = merge;
+    f.Emit(ValueOpcode::BufferAtomicIAdd32,
+           {f.Buffer(words), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+           f.AddMemory({.kind = ResourceKind::Buffer}, 0x20u));
+    CheckFatal([&] { f.PlanAndTrack(); }, "not a valid runtime value",
+               "switch-off finite atomic planning changed legacy behavior");
+  }
+  {
+    Fixture f;
+    std::array<Value, 4> table_words;
+    for (uint32_t word = 0; word < table_words.size(); ++word) table_words[word] = f.UserData(word);
+    const auto table = f.Buffer(table_words);
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto active = f.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)});
+    const auto key = f.Emit(ValueOpcode::ReadFirstLane, {lane, active});
+    const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(4u)});
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < words.size(); ++word)
+      words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+          f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u,
+                       .component_index = word, .component_count = 4u}, 0x40u + word * 4u));
+    f.Emit(ValueOpcode::BufferAtomicOr32,
+           {f.Buffer(words), lane, Value(0u), Value(0u), Value(1u), active},
+           f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true, .coherent = true}, 0x60u));
+    CheckFatal([&] { f.PlanAndTrack(); }, "not a valid runtime value",
+               "switch-off keyed atomic planning changed legacy behavior");
+  }
+}
+
+void TestGpuKeyedRawIndexedStore() {
+  const auto make = [](bool indexed, bool masked,
+                       ValueOpcode access = ValueOpcode::StoreBufferU32) {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    std::array<Value, 4> table_words, selector_words;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      table_words[word] = f.UserData(word);
+      selector_words[word] = f.UserData(4u + word);
+    }
+    const auto table = f.Buffer(table_words);
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto active = f.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)});
+    const auto material = f.Emit(ValueOpcode::LoadBufferU32x2,
+        {f.Buffer(selector_words), lane, Value(0u), Value(0u), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 2u, .component_count = 2u,
+                     .idxen = true}, 0x1c0u));
+    const auto packed = f.Emit(ValueOpcode::CompositeExtractU32x2, {material, Value(1u)});
+    const auto field = masked ? f.Emit(ValueOpcode::BitwiseAnd32, {Value(0xffffffu), packed}) : packed;
+    const auto local = f.Emit(ValueOpcode::SelectU32, {active, field, packed});
+    const auto key = f.Emit(ValueOpcode::ReadFirstLane, {local, active});
+    const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(4u)});
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < 4u; ++word)
+      words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+          f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u,
+                       .component_index = word, .component_count = 4u}, 0x1d0u + word * 4u));
+    f.Emit(access, {f.Buffer(words), lane, Value(0u), Value(0u), Value(42u), active},
+        f.AddMemory({.kind = ResourceKind::Buffer, .idxen = indexed, .coherent = true}, 0x1e0u));
+    f.PlanAndTrack();
+    return fixture;
+  };
+  for (const auto access : {ValueOpcode::StoreBufferU32, ValueOpcode::BufferAtomicIAdd32,
+                            ValueOpcode::BufferAtomicOr32}) {
+    auto fixture = make(true, true, access);
+    const auto plan = ExtractResourcePlan(fixture->program);
+    uint32_t roots = 0;
+    for (const auto& buffer : plan.info.buffers) {
+      const auto& indirect = plan.descriptor_sources[buffer.source].indirect_descriptor;
+      if (!indirect) continue;
+      Check(indirect->table_scalar && indirect->table_stride == 16u && !indirect->selector &&
+                indirect->table_maximum == 0xffffffu && indirect->key_count.IsEmpty(),
+            "GPU-keyed raw indexed store read its key on the CPU instead of using the V# table");
+      ++roots;
+    }
+    Check(roots == 1u, "GPU-keyed raw indexed access lost its candidate root");
+    uint32_t selections = 0;
+    for (const auto* block : fixture->program.blocks)
+      for (const auto& inst : *block) selections += inst.GetOpcode() == ValueOpcode::GetBufferResourceIndex;
+    Check(selections == 1u, "GPU-keyed raw indexed store has no runtime descriptor selection");
+  }
+
+  for (const auto access : {ValueOpcode::StoreBufferU32, ValueOpcode::BufferAtomicIAdd32,
+                            ValueOpcode::BufferAtomicOr32}) {
+    CheckFatal([&] { make(false, true, access); }, "not a valid runtime value",
+               "non-indexed raw access accepted a GPU key");
+    CheckFatal([&] { make(true, false, access); }, "not a valid runtime value",
+               "indexed raw access accepted an unbounded GPU key");
+  }
+}
+
+void TestBranchSelectedDescriptorWord() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  const auto make = [](ValueOpcode access, bool address_write = false) {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    auto* entry = f.block;
+    auto* offset = f.AddBlock();
+    auto* merge = f.AddBlock();
+    const auto address = f.Address(f.UserData(0u), f.UserData(1u));
+    const auto load = [&](uint32_t byte_offset, uint32_t pc) {
+      MemoryInfo memory;
+      memory.kind = ResourceKind::ScalarAddress;
+      memory.offset = byte_offset;
+      return f.Emit(ValueOpcode::LoadAddressU32, {address, Value(0u), Value(0u), Value(true)},
+                    f.AddMemory(memory, pc));
+    };
+    const auto flags = load(0u, 0x10u);
+    const auto chosen = f.Emit(ValueOpcode::BitwiseAnd32, {Value(0x10u), flags});
+    const auto condition = f.Emit(ValueOpcode::INotEqual32, {Value(0u), chosen});
+    const auto length = load(8u, 0x20u);
+    entry->AddBranch(offset);
+    entry->AddBranch(merge);
+    entry->condition = condition;
+    entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                         .true_block = offset, .false_block = merge};
+    if (address_write) {
+      f.Emit(ValueOpcode::StoreAddressU32, {address, Value(0u), Value(0u), Value(9u), Value(true)},
+             f.AddMemory({.kind = ResourceKind::Flat, .address_is_full = true}, 0x40u));
+    }
+    f.block = offset;
+    const auto moved = f.Emit(ValueOpcode::IAdd32, {load(4u, 0x30u), f.UserData(2u)});
+    offset->AddBranch(merge);
+    offset->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+    f.block = merge;
+    auto& base = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+    base.AddPhiOperand(entry, Value(0u));
+    base.AddPhiOperand(offset, moved);
+    merge->terminator.kind = CFG::TerminatorKind::Return;
+    f.Emit(access, {f.Buffer({Value(&base), f.UserData(3u), length, Value(0x16204u)}),
+                    Value(0u), Value(0u), Value(0u), Value(42u), Value(true)},
+           f.AddMemory({.kind = ResourceKind::Buffer, .coherent = true}, 0x1e0u));
+    f.PlanAndTrack();
+    return fixture;
+  };
+  for (const auto access : {ValueOpcode::StoreBufferU32, ValueOpcode::BufferAtomicIAdd32,
+                            ValueOpcode::BufferAtomicOr32}) {
+    auto fixture = make(access);
+    const auto plan = ExtractResourcePlan(fixture->program);
+    Check(plan.info.buffers.size() == 1u,
+          "branch-selected descriptor word was not tracked");
+    for (const uint32_t flag : {0x10u, 0u}) {
+      constexpr uint32_t table = 0x2000u;
+      LinearTestMemory memory;
+      memory.words[(table - memory.base) / 4u] = flag;
+      memory.words[(table - memory.base) / 4u + 1u] = 0x300u;
+      memory.words[(table - memory.base) / 4u + 2u] = 0x40u;
+      std::array<uint32_t, 8> user_data{table, 0u, 0x10u, 0x5000u};
+      const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                               .read_specialization_memory = ReadLinearTestMemory};
+      FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+      ResourceSnapshot snapshot;
+      ResourceSpecialization specialization;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                snapshot.buffers.size() == 1u &&
+                snapshot.buffers[0].dwords[0] == (flag != 0u ? 0x310u : 0u) &&
+                snapshot.buffers[0].dwords[2] == 0x40u,
+            "branch-selected descriptor word did not follow its scalar branch");
+    }
+    CheckFatal([&] { make(access, true); }, "not a valid runtime value",
+               "branch read through memory a global store may rewrite was accepted");
+  }
+}
+
+void TestFiniteBufferAtomic() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  const auto Build = [](Fixture& fixture, ValueOpcode atomic, Value data) {
+    auto* entry = fixture.block;
+    auto* reloaded = fixture.AddBlock();
+    auto* merge = fixture.AddBlock();
+    entry->AddBranch(reloaded);
+    entry->AddBranch(merge);
+    reloaded->AddBranch(merge);
+    std::array<Value, 8> descriptors;
+    for (uint32_t word = 0; word < descriptors.size(); ++word)
+      descriptors[word] = fixture.UserData(word);
+    const auto lane = fixture.Emit(ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
+    entry->condition = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
+    entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                        .true_block = reloaded, .false_block = merge};
+    reloaded->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+    merge->terminator.kind = CFG::TerminatorKind::Return;
+    fixture.block = merge;
+    std::array<Value, 4> chosen;
+    for (uint32_t word = 0; word < chosen.size(); ++word) {
+      auto& phi = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      phi.AddPhiOperand(entry, descriptors[word]);
+      phi.AddPhiOperand(reloaded, descriptors[word + 4u]);
+      chosen[word] = Value(&phi);
+    }
+    const auto handle = fixture.Buffer(chosen, 0x980);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Buffer;
+    fixture.Emit(atomic, {handle, Value(0u), Value(0u), Value(0u), data, Value(true)},
+                 fixture.AddMemory(memory, 0x980));
+    return std::pair{handle, merge};
+  };
+  Fixture fixture;
+  auto* entry = fixture.block;
+  const auto [handle, merge] = Build(fixture, ValueOpcode::BufferAtomicIAdd32, Value(1u));
+  fixture.PlanAndTrack();
+  const auto& tracked = fixture.program.memory_info[0];
+  Check(tracked.kind == ResourceKind::Buffer &&
+            tracked.resource < fixture.program.info.buffers.size(),
+        "atomic on a Phi of two buffer descriptors was not bound as a buffer");
+  const auto root = tracked.resource;
+  const auto& finite = fixture.program
+      .descriptor_sources[fixture.program.info.buffers[root].source].indirect_descriptor;
+  Check(fixture.program.info.buffers[root].atomic && finite && finite->sources.size() == 2,
+        "finite buffer plan lost a descriptor or its atomic use");
+  const auto* selection = handle.Instruction()->Arg(0).TryInstruction();
+  Check(selection != nullptr && selection->GetOpcode() == ValueOpcode::GetBufferResourceIndex,
+        "finite buffer handle does not select its candidate");
+  const auto* key = selection->Arg(0).TryInstruction();
+  Check(key != nullptr && key->GetOpcode() == ValueOpcode::Phi && key->Parent() == merge &&
+            key->PhiBlock(0) == entry && key->PhiBlock(1) != entry &&
+            key->Arg(0).U32() == 0 && key->Arg(1).U32() == 1,
+        "finite buffer key does not follow the descriptor Phis");
+  const auto plan = ExtractResourcePlan(fixture.program);
+  const std::array<uint32_t, 8> user_data{0x1000, 16u << 16u, 1, 0x4dfac,
+                                          0x3000, 16u << 16u, 1, 0x4dfac};
+  TestMemory memory;
+  const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                           .read_specialization_memory = ReadTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "finite buffer descriptors could not materialize");
+  ApplyResourceSpecialization(fixture.program, specialization);
+  const auto& candidates = fixture.program.info.buffers[root].indirect_resources;
+  Check(candidates.size() == 2 && std::ranges::max(candidates) < snapshot.buffers.size(),
+        "finite buffer specialization lost a candidate");
+  Check(snapshot.buffers[candidates[0]].dwords[0] == 0x1000 &&
+            snapshot.buffers[candidates[1]].dwords[0] == 0x3000,
+        "finite buffer candidates do not hold the two descriptors in key order");
+  Check(std::ranges::all_of(candidates, [&](uint32_t candidate) {
+          return fixture.program.info.buffers[candidate].atomic;
+        }),
+        "finite buffer candidate is not tracked as atomically written");
+
+  Fixture wide;
+  Build(wide, ValueOpcode::BufferAtomicIAdd64, Value(uint64_t{1}));
+  CheckFatal([&] { wide.PlanAndTrack(); }, "not a valid runtime value",
+             "finite buffer planning accepted a 64-bit atomic without candidate selection");
+}
+
 void TestFiniteBufferSelection() {
   enum class Variant { Valid, WiderExec, Unbounded, Cycle, TooMany };
   const auto make = [](Variant variant) {
@@ -9984,7 +10251,7 @@ void TestMalformedMemoryKindsRejected() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
     const auto Run = [](const char *name, auto test) {
       try {
@@ -9993,6 +10260,29 @@ int main() {
         throw std::runtime_error(std::string(name) + ": " + exception.what());
       }
     };
+    if (argc == 2 && std::strcmp(argv[1], "--gpu-selected-writes-only") == 0) {
+#ifdef _WIN32
+      _putenv_s("KYTY_GPU_SELECTED_WRITES", "1");
+#else
+      setenv("KYTY_GPU_SELECTED_WRITES", "1", 1);
+#endif
+      Run("GPU-keyed raw indexed stores", TestGpuKeyedRawIndexedStore);
+      Run("branch-selected descriptor word", TestBranchSelectedDescriptorWord);
+      Run("finite buffer atomic", TestFiniteBufferAtomic);
+      std::cout << "GPU-selected write tests passed\n";
+      return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--gpu-selected-writes-off-only") == 0) {
+#ifdef _WIN32
+      _putenv_s("KYTY_GPU_SELECTED_WRITES", "0");
+#else
+      setenv("KYTY_GPU_SELECTED_WRITES", "0", 1);
+#endif
+      Run("GPU-selected writes off", TestGpuSelectedWritesOff);
+      Run("legacy formatted store", TestBoundedFormattedBufferStore);
+      std::cout << "GPU-selected write switch-off tests passed\n";
+      return 0;
+    }
     Run("dense buffers", TestDenseBufferTracking);
     Run("compute buffer fill", TestComputeBufferFill);
     Run("scalar/vector alias", TestScalarAndVectorBufferAlias);
@@ -10042,6 +10332,7 @@ int main() {
     Run("packed material buffer store", TestPackedMaterialBufferStore);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);
+    Run("GPU-selected writes off", TestGpuSelectedWritesOff);
     Run("guarded carried buffer key", TestGuardedCarriedBufferKey);
     Run("packed scalar buffer selection", TestPackedScalarBufferSelection);
     Run("conditional sampler phi", TestConditionalSamplerPhi);
