@@ -103,7 +103,10 @@ struct SrtWalkerGuardStats {
 void SetSrtWalkerGuardCounting(bool counting);
 SrtWalkerGuardStats GetSrtWalkerGuardStats();
 
-enum class RuntimeValueType { Any, Integer, ImmutableInteger };
+// ImmutableInteger excludes every memory read; StorageImmutableInteger excludes only reads which
+// buffer, image or shared-memory writes can change. Address reads remain available only when there
+// is no address write.
+enum class RuntimeValueType { Any, Integer, ImmutableInteger, StorageImmutableInteger };
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
                           RuntimeValueType type = RuntimeValueType::Any);

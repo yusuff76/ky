@@ -133,6 +133,8 @@ uint64_t CodegenSwitches() {
 	if (env("KYTY_EXEC_SELECTS")[0] == '0' || env("KYTY_EXEC_SELECT_ELIM")[0] == '0') {
 		switches |= 8u;
 	}
+	// GpuSelectedWritesEnabled (ShaderIR.h).
+	if (ShaderRecompiler::IR::GpuSelectedWritesEnabled()) switches |= 16u;
 	return switches;
 }
 
