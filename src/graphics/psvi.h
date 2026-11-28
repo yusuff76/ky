@@ -13,12 +13,15 @@
 // This first step runs PSVI as an OBSERVER: KytyPS5's own path still does everything (labels,
 // flips, rendering or KYTY_NULL_GPU), so PSVI cannot stall the game. The hooks only enqueue an
 // event: PSVI never reads guest memory on a game thread and takes no lock there; its scan thread
-// reads guest memory through LibKernel::Memory::TryReadBacking (the fault-free backing alias).
+// reads guest memory through zero-copy views of the backing alias (TryGetBackingView) and
+// LibKernel::Memory::CopySparseMemory for everything else.
 // PSVI logs "PSVI ..." lines every 5 s and "PSVI-JSON {...}" snapshots to stdout.
 //
 // Runtime toggles (KYTY_TOGGLE_FILE, read once per suspend point): psvi_off=1 stops forwarding
 // (the hooks cost one relaxed load); back to 0 restarts PSVI's scan state, which resynchronises at
 // the next release. psvi_stop=1 shuts PSVI down for good (finishes its queue, final report).
+// psvi_view / psvi_verify / psvi_engine / psvi_wake / psvi_record are forwarded to
+// psvi_ffi_set_option when they change (see psvi.cpp), for in-run A/B of PSVI's own factors.
 //
 // Zero cost when KYTY_PSVI is unset: each hook is one relaxed load of a flag that stays false.
 namespace Libs::Graphics::Psvi {
