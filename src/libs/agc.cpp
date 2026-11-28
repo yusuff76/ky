@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "graphics/frameCapture.h"
+#include "graphics/psvi.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -83,6 +84,7 @@ void Initialize() {
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(AgcDriver::Initialize() != OK);
 	ShaderInit();
+	Psvi::Initialize();
 }
 
 RenderContext* AgcRenderer() noexcept {
@@ -653,6 +655,9 @@ int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile voi
 
 	ShaderMapUserData(base, map);
 	FrameCapture::ShaderMapped(base, map);
+	if (Psvi::On()) {
+		Psvi::ShaderRegistered(base, static_cast<uint32_t>(h->type), h->shader_size);
+	}
 
 	EXIT_NOT_IMPLEMENTED((base & 0xFFFF0000000000FFull) != 0);
 
@@ -1543,6 +1548,9 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	PRINT_NAME();
 
 	FrameCapture::SuspendPoint();
+	if (Psvi::Loaded()) {
+		Psvi::SuspendPoint();
+	}
 	g_renderer->GetGpu().SuspendPoint();
 
 	return OK;
@@ -3579,6 +3587,9 @@ int KYTY_SYSV_ABI AgcRewindPatchSetRewindState(uint32_t* cmd, uint8_t state) {
 	const int result = patch_packet_control_bit31(cmd, Pm4::IT_REWIND, state);
 	if (result == OK && state != 0 && g_renderer != nullptr) {
 		FrameCapture::ReleaseRewind(cmd);
+		if (Psvi::On()) {
+			Psvi::ReleaseRewind(cmd);
+		}
 		g_renderer->GetGpu().ReleaseRewind(cmd);
 	}
 	return result;
@@ -4237,6 +4248,9 @@ static TessellationDriverState g_tessellation_driver_state {};
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 	FrameCapture::Submit(0, dcb, size_in_dwords);
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
+	if (Psvi::On()) {
+		Psvi::Submit(0, dcb, size_in_dwords);
+	}
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
 }
 
@@ -4298,6 +4312,9 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 
 	FrameCapture::Submit(queue, acb, size_in_dwords);
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
+	if (Psvi::On()) {
+		Psvi::Submit(queue, acb, size_in_dwords);
+	}
 	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
 }
 

@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/psviGold.h"
+#include "graphics/psvi.h"
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
@@ -1768,6 +1769,9 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	}
 	NoteGuestSync();
 	if (PsviOracle::On()) PsviOracle::Flip(false);
+	if (Psvi::On()) {
+		Psvi::Flip();
+	}
 	if (Common::NullBackend::Enabled()) {
 		// Shown at once: no vblank wait, nothing presented (videoOut.cpp).
 		const auto request =
