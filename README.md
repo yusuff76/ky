@@ -1,4 +1,48 @@
-# grand-theft-shaders\n\n**GTA VI reached its first visible in-game scene in a local Kyty build on Windows 11, with an AMD Ryzen CPU and an NVIDIA RTX GPU running Vulkan.** The character, nearby buildings and distant lights appeared after the loading artwork cleared. Frame delivery was still uneven.\n\nThis branch documents that particular combination. The CPU and GPU need different parts of the emulator to work together. Kyty patches guest instructions for the AMD CPU, protects the guest stack on Windows, and translates the game’s shaders for the NVIDIA Vulkan driver. A successful boot tests only the beginning of that path. The milestone here was getting the driver through the first 3D scene.\n\n## What the local run established\n\n| Check | Observation |\n| --- | --- |\n| Graphics device | The game window named the intended NVIDIA adapter. The log confirmed Vulkan. |\n| Loading | A GPU reset first occurred during a compute shader. Guarding only that shader moved the reset to a different shader. The broader loop guard let this run reach the scene. |\n| First frame | The character and environment rendered. Sustained playable FPS, a complete playthrough and consistently smooth audio are still unverified. |\n| Caching | A later launch reused hundreds of graphics pipelines. After enabling the separate shader cache and restarting, the emulator also wrote translated shaders to disk. |\n\nThe local integration included selected changes from Molier’s pull requests. This public branch starts from Flo’s upstream source. The observations above describe the local integration and provide a comparison point for testing this branch.\n\n## Try the Windows configuration\n\nBuild the Windows release using the upstream instructions below. Use game files you obtained yourself and keep a separate working directory for this build’s caches and saves. From that directory, the following PowerShell example starts the emulator. Replace the two example paths with your own.\n\n```powershell\n$emulator = 'C:\\path\\to\\kyty_emulator.exe'\n$game = 'C:\\path\\to\\game-copy'\n\n$env:KYTY_SHADER_LOOP_LIMIT = '65536'\n$env:KYTY_SUBGROUP_STAGE_SIZE = '1'\n$env:KYTY_DISPATCH_LIMITS = '1'\n\n& $emulator --game $game --amd-cpu --redzone --shader-cache\n```\n\nConfirm the NVIDIA card name in the game window. On a multi-GPU system, add `--gpu <index>` if you need to select a different adapter. Adapter numbers depend on the machine. During this test, the startup **Continue** prompt used the controller’s cross button, mapped to **J** on the keyboard.\n\nThe loop limit is a workaround for this loading sequence. It lets a shader invocation end early if its loops exhaust the budget. That can affect later scenes, so record the setting when comparing runs.\n\n## Reading a slow first load\n\nA black frame with a shader counter can last while the driver builds pipelines. **Zero queued** can still mean work is in progress if the **active** count is above zero. In the observed run, individual pipeline waits lasted several seconds.\n\nFor a warm-start comparison, close the emulator normally and relaunch the same build with the same options from the same directory. Check the `Shader cache: loaded` and `Pipeline binaries:` lines for actual reuse. A new area, a different build, or changed shader options can require fresh compilation. Reaching the same scene twice and comparing its frame times gives a more meaningful result than the FPS on a loading screen.\n\n---\n\n# KytyPS5
+# grand-theft-shaders
+
+**GTA VI reached its first visible in-game scene in a local Kyty build on Windows 11, with an AMD Ryzen CPU and an NVIDIA RTX GPU running Vulkan.** The character, nearby buildings and distant lights appeared after the loading artwork cleared. Frame delivery was still uneven.
+
+This branch documents that particular combination. The CPU and GPU need different parts of the emulator to work together. Kyty patches guest instructions for the AMD CPU, protects the guest stack on Windows, and translates the game’s shaders for the NVIDIA Vulkan driver. A successful boot tests only the beginning of that path. The milestone here was getting the driver through the first 3D scene.
+
+## What the local run established
+
+| Check | Observation |
+| --- | --- |
+| Graphics device | The game window named the intended NVIDIA adapter. The log confirmed Vulkan. |
+| Loading | A GPU reset first occurred during a compute shader. Guarding only that shader moved the reset to a different shader. The broader loop guard let this run reach the scene. |
+| First frame | The character and environment rendered. Sustained playable FPS, a complete playthrough and consistently smooth audio are still unverified. |
+| Caching | A later launch reused hundreds of graphics pipelines. After enabling the separate shader cache and restarting, the emulator also wrote translated shaders to disk. |
+
+The local integration included selected changes from Molier’s pull requests. This public branch starts from Flo’s upstream source. The observations above describe the local integration and provide a comparison point for testing this branch.
+
+## Try the Windows configuration
+
+Build the Windows release using the upstream instructions below. Use game files you obtained yourself and keep a separate working directory for this build’s caches and saves. From that directory, the following PowerShell example starts the emulator. Replace the two example paths with your own.
+
+```powershell
+$emulator = 'C:\path\to\kyty_emulator.exe'
+$game = 'C:\path\to\game-copy'
+
+$env:KYTY_SHADER_LOOP_LIMIT = '65536'
+$env:KYTY_SUBGROUP_STAGE_SIZE = '1'
+$env:KYTY_DISPATCH_LIMITS = '1'
+
+& $emulator --game $game --amd-cpu --redzone --shader-cache
+```
+
+Confirm the NVIDIA card name in the game window. On a multi-GPU system, add `--gpu <index>` if you need to select a different adapter. Adapter numbers depend on the machine. During this test, the startup **Continue** prompt used the controller’s cross button, mapped to **J** on the keyboard.
+
+The loop limit is a workaround for this loading sequence. It lets a shader invocation end early if its loops exhaust the budget. That can affect later scenes, so record the setting when comparing runs.
+
+## Reading a slow first load
+
+A black frame with a shader counter can last while the driver builds pipelines. **Zero queued** can still mean work is in progress if the **active** count is above zero. In the observed run, individual pipeline waits lasted several seconds.
+
+For a warm-start comparison, close the emulator normally and relaunch the same build with the same options from the same directory. Check the `Shader cache: loaded` and `Pipeline binaries:` lines for actual reuse. A new area, a different build, or changed shader options can require fresh compilation. Reaching the same scene twice and comparing its frame times gives a more meaningful result than the FPS on a loading screen.
+
+---
+
+# KytyPS5
 
 [![Build KytyPS5 (Windows)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Windows%29&label=Build%20KytyPS5%20%28Windows%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
 [![Build KytyPS5 (Linux)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Linux%29&label=Build%20KytyPS5%20%28Linux%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
