@@ -944,6 +944,7 @@ struct kyty_shader_walk_scratch {
 	IR::ResourceSnapshot                    snapshot;
 	IR::ResourceSpecialization              specialization;
 	std::vector<uint8_t>                    specialization_blob;
+	IR::Writer                              spec_writer; // reused: no allocation per walk
 	std::vector<kyty_shader_indirect_table> tables;
 	std::vector<kyty_shader_gpu_forward>    forwards;
 	std::vector<uint64_t>                   reads, loads;
@@ -1160,7 +1161,9 @@ kyty_shader_status kyty_shader_walk(const kyty_shader_plan* plan, const kyty_sha
 	}
 	if (!ok) return Fail(error, KYTY_SHADER_ERROR_WALK_FAILED, "resources could not be materialized");
 	const auto& snap      = s.snapshot;
-	s.specialization_blob = Encode(s.specialization);
+	s.spec_writer.bytes.clear();
+	IR::IoAll(s.spec_writer, s.specialization);
+	s.specialization_blob.swap(s.spec_writer.bytes); // keeps both buffers' capacity across walks
 	s.tables.clear();
 	for (const auto& t: snap.indirect_buffer_tables) {
 		s.tables.push_back({t.root_resource, t.header_word, Descriptors(t.entries),
