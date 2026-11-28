@@ -7780,7 +7780,7 @@ void TestIndirectFormattedStoreTypedIr() {
     }
     const auto handle = Value(&block->AppendNewInst(
         ValueOpcode::GetBufferResource, {words[0], words[1], words[2], words[3]}));
-    Value data = bits == 16u ? Value(uint16_t{42u}) : Value(42u);
+    Value data = Value(42u);
     if (opcode == ValueOpcode::StoreBufferU32x2)
       data = Value(&block->AppendNewInst(ValueOpcode::CompositeConstructU32x2,
                                         {Value(42u), Value(43u)}));
@@ -7806,8 +7806,9 @@ void TestIndirectFormattedStoreTypedIr() {
       descriptors[first + 3] = uint32_t(format) << 12u | swizzle;
     }
     const auto address = reinterpret_cast<uint64_t>(descriptors.data());
-    const std::array<uint32_t, 16> user_data{static_cast<uint32_t>(address),
-        static_cast<uint32_t>(address >> 32u), 16u << 16u, 2u, 0x5204u};
+    const std::array<uint32_t, 16> user_data{
+        static_cast<uint32_t>(address),
+        static_cast<uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), 2u, 0x5204u};
     const SrtRuntime runtime{.user_data = user_data,
                              .read_specialization_memory = ReadHostTestMemory};
     ResourceSnapshot snapshot;
@@ -7823,7 +7824,7 @@ void TestIndirectFormattedStoreTypedIr() {
     CheckSpirvBinaryValidates(compiled.spirv);
   };
   run(ValueOpcode::StoreBufferU32x3, 32u, 3u, 3u, F::k32_32_32_32Float,
-      Libs::Graphics::DstSel(4, 5, 6, 1));
+      Libs::Graphics::DstSel(4, 5, 6, 7));
   run(ValueOpcode::StoreBufferU32, 16u, 2u, 1u, F::k16_16Float,
       Libs::Graphics::DstSel(4, 5, 0, 1));
   run(ValueOpcode::StoreBufferU32x2, 16u, 4u, 2u, F::k16_16_16_16Float,

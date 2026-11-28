@@ -4922,7 +4922,12 @@ private:
 	// Phis, and runtime-uniform wrappers. All proofs finish before the program is changed.
 	bool TryMakeFiniteBufferDescriptor(Inst& handle, const DescriptorSource& initial_descriptor,
 	                                   IndirectDescriptorPlan& plan) {
-		if (!FiniteBufferDescriptorsEnabled()) return false;
+		// GPU-selected atomics also need the finite planner when a Phi selects the descriptor.
+		if (!FiniteBufferDescriptorsEnabled() &&
+		    !(GpuSelectedWritesEnabled() && std::ranges::all_of(handle.Uses(), [](const Use& use) {
+			      return use.user->GetType() == Type::U32 &&
+			             BufferAccessOf(use.user->GetOpcode()) == BufferAccess::Atomic;
+		      }))) return false;
 		if (handle.GetOpcode() != ValueOpcode::GetBufferResource || handle.NumArgs() != 4u ||
 		    handle.Uses().empty()) {
 			return false;
