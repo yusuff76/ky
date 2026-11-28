@@ -7746,6 +7746,7 @@ void TestFiniteBufferDescriptorPhiAtomic() {
 }
 
 void TestIndirectFormattedStoreTypedIr() {
+  using namespace Libs::Graphics::ShaderRecompiler;
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   using F = Libs::Graphics::Prospero::BufferFormat;
   const auto run = [](ValueOpcode opcode, uint32_t bits, uint32_t components,
@@ -7773,8 +7774,9 @@ void TestIndirectFormattedStoreTypedIr() {
     for (uint32_t word = 0; word < words.size(); ++word) {
       program.memory_info.push_back({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u,
                                      .component_index = word, .component_count = 4u});
-      words[word] = Value(&block->AppendNewInst(ValueOpcode::ReadConstBuffer,
-          {table, offset}, MemoryFlags{.index = static_cast<uint32_t>(word)}));
+      auto& read = block->AppendNewInst(ValueOpcode::ReadConstBuffer, {table, offset});
+      read.SetFlags(MemoryFlags{.index = word});
+      words[word] = Value(&read);
     }
     const auto handle = Value(&block->AppendNewInst(
         ValueOpcode::GetBufferResource, {words[0], words[1], words[2], words[3]}));
@@ -7788,9 +7790,8 @@ void TestIndirectFormattedStoreTypedIr() {
     program.memory_info.push_back({.kind = ResourceKind::Buffer, .data_dwords = dwords,
                                    .data_bits = bits, .component_count = components,
                                    .formatted = true, .idxen = true, .coherent = true});
-    block->AppendNewInst(opcode,
-        {handle, lane, Value(0u), Value(0u), data, Value(true)},
-        MemoryFlags{.index = static_cast<uint32_t>(program.memory_info.size() - 1u)});
+    auto& store = block->AppendNewInst(opcode, {handle, lane, Value(0u), Value(0u), data, Value(true)});
+    store.SetFlags(MemoryFlags{.index = static_cast<uint32_t>(program.memory_info.size() - 1u)});
     ShaderComputeInputInfo compute{};
     TrackResources(program, {}, {}, {.compute = &compute});
     Check(program.info.buffers.size() == 1u && program.info.buffers[0].written,
