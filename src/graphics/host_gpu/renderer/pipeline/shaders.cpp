@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/createStats.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaryStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -27,18 +28,39 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <set>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
+
+namespace {
+
+// Owns a creation-feedback chain for as long as the create call runs. Constructed only when the
+// reporter is on and the device enabled VK_EXT_pipeline_creation_feedback; an empty optional
+// leaves the create info's pNext chain exactly as upstream builds it.
+struct CreationFeedback {
+	vk::PipelineCreationFeedback                        total {};
+	std::array<vk::PipelineCreationFeedback, 8>         stages {};
+	vk::PipelineCreationFeedbackCreateInfo              info {};
+
+	explicit CreationFeedback(uint32_t stage_count) {
+		info.pPipelineCreationFeedback          = &total;
+		info.pipelineStageCreationFeedbackCount = stage_count;
+		info.pPipelineStageCreationFeedbacks    = stages.data();
+	}
+};
+
+} // namespace
 
 bool RetainModuleSpirv() {
 	static const bool enabled = [] {
@@ -592,11 +614,39 @@ vk::Pipeline CreateHostPipeline(GraphicContext& graphics, vk::PipelineLayout lay
 		pipeline_info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
 	}
 
+	auto&       stats = CreateStats::Global();
+	const bool  on    = CreateStats::Enabled();
+	std::optional<CreationFeedback> feedback;
+	if (on && graphics.pipeline_creation_feedback_enabled) {
+		feedback.emplace(shader_stage_count);
+		// pipeline_info.pNext already points at rendering_info.
+		rendering_info.pNext = &feedback->info;
+	}
+	std::chrono::steady_clock::time_point begin;
+	if (on) {
+		begin = std::chrono::steady_clock::now();
+		CreateStats::Enter(stats);
+	}
+
 	vk::Pipeline pipeline;
 	Common::ShaderCompileStatus::Work compile_work;
 	// Through our own pipeline binaries when the device has them (PipelineBinaryStore).
+	const auto feedback_flags =
+	    feedback ? feedback->total.flags : vk::PipelineCreationFeedbackFlags {};
+	const auto driver_ns = feedback ? feedback->total.duration : 0;
 	const auto result =
 	    PipelineBinaryStore::Get().CreateGraphics(graphics, driver_cache, pipeline_info, &pipeline);
+	if (on) {
+		CreateStats::Leave(
+		    stats, stats.graphics,
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		                              std::chrono::steady_clock::now() - begin)
+		                              .count()),
+		    static_cast<bool>(feedback_flags & vk::PipelineCreationFeedbackFlagBits::eValid),
+		    static_cast<bool>(feedback_flags &
+		                      vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit),
+		    driver_ns);
+	}
 	if (result != vk::Result::eSuccess) {
 		ExitPipelineFailure("vkCreateGraphicsPipelines", result, stages);
 	}
@@ -649,11 +699,38 @@ vk::Pipeline CreateHostPipeline(GraphicContext& graphics, vk::PipelineLayout lay
 	info.stage  = comp_shader_stage_info;
 	info.layout = layout;
 
+	auto&       stats = CreateStats::Global();
+	const bool  on    = CreateStats::Enabled();
+	std::optional<CreationFeedback> feedback;
+	if (on && graphics.pipeline_creation_feedback_enabled) {
+		feedback.emplace(1);
+		info.pNext = &feedback->info;
+	}
+	std::chrono::steady_clock::time_point begin;
+	if (on) {
+		begin = std::chrono::steady_clock::now();
+		CreateStats::Enter(stats);
+	}
+
 	vk::Pipeline pipeline;
 	Common::ShaderCompileStatus::Work compile_work;
 	// Through our own pipeline binaries when the device has them (PipelineBinaryStore).
+	const auto feedback_flags =
+	    feedback ? feedback->total.flags : vk::PipelineCreationFeedbackFlags {};
+	const auto driver_ns = feedback ? feedback->total.duration : 0;
 	const auto result =
 	    PipelineBinaryStore::Get().CreateCompute(graphics, driver_cache, info, &pipeline);
+	if (on) {
+		CreateStats::Leave(
+		    stats, stats.compute,
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		                              std::chrono::steady_clock::now() - begin)
+		                              .count()),
+		    static_cast<bool>(feedback_flags & vk::PipelineCreationFeedbackFlagBits::eValid),
+		    static_cast<bool>(feedback_flags &
+		                      vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit),
+		    driver_ns);
+	}
 	if (result != vk::Result::eSuccess) {
 		const ShaderModule* modules[] = {&module};
 		ExitPipelineFailure("vkCreateComputePipelines", result, modules);
