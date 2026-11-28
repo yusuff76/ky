@@ -5525,7 +5525,7 @@ private:
 					    atomic ? (TryMakeFiniteDescriptor(*handle, plan) ||
 					              (FiniteBufferDescriptorsEnabled() &&
 					               TryMakeFiniteBufferDescriptor(*handle, descriptor, plan)) ||
-					              (IndirectBufferAccess(inst) &&
+					              ((GpuSelectedWritesEnabled() || IndirectBufferAccess(inst)) &&
 					               TryMakeIndirectBuffer(*handle, descriptor, plan)))
 					            : (TryMakeNestedDescriptor(*handle, descriptor, plan) ||
 					              (sampler && TryMakeFiniteDescriptor(*handle, plan)) ||
