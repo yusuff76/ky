@@ -938,13 +938,32 @@ struct HeapRowAdapter final: IR::HeapRowSource {
 
 } // namespace
 
+namespace {
+// Serializes like IR::Writer (same Io overloads, same bytes) into a buffer that only grows:
+// small writes become a bounds check and a fixed-size copy instead of a vector insert.
+struct FastWriter {
+	std::vector<uint8_t> buf;
+	size_t               n = 0;
+	void Raw(const void* data, size_t size) {
+		if (buf.size() - n < size) [[unlikely]] buf.resize(std::max(buf.size() * 2, n + size + 4096));
+		std::memcpy(buf.data() + n, data, size);
+		n += size;
+	}
+};
+bool VerifySpecWriter() {
+	static const bool on = std::getenv("KYTY_SHADER_VERIFY_SPEC") != nullptr;
+	return on;
+}
+} // namespace
+
 struct kyty_shader_walk_scratch {
 	IR::WalkScratch                         scratch;
 	uint64_t                                plan_serial = 0;
 	IR::ResourceSnapshot                    snapshot;
 	IR::ResourceSpecialization              specialization;
 	std::vector<uint8_t>                    specialization_blob;
-	IR::Writer                              spec_writer; // reused: no allocation per walk
+	IR::Writer                              spec_writer; // verify mode only
+	FastWriter                              spec_fast;   // reused: no allocation per walk
 	std::vector<kyty_shader_indirect_table> tables;
 	std::vector<kyty_shader_gpu_forward>    forwards;
 	std::vector<uint64_t>                   reads, loads;
@@ -1161,9 +1180,16 @@ kyty_shader_status kyty_shader_walk(const kyty_shader_plan* plan, const kyty_sha
 	}
 	if (!ok) return Fail(error, KYTY_SHADER_ERROR_WALK_FAILED, "resources could not be materialized");
 	const auto& snap      = s.snapshot;
-	s.spec_writer.bytes.clear();
-	IR::IoAll(s.spec_writer, s.specialization);
-	s.specialization_blob.swap(s.spec_writer.bytes); // keeps both buffers' capacity across walks
+	s.spec_fast.n = 0;
+	IR::IoAll(s.spec_fast, s.specialization);
+	if (VerifySpecWriter()) {
+		s.spec_writer.bytes.clear();
+		IR::IoAll(s.spec_writer, s.specialization);
+		if (s.spec_writer.bytes.size() != s.spec_fast.n ||
+		    std::memcmp(s.spec_writer.bytes.data(), s.spec_fast.buf.data(), s.spec_fast.n) != 0) {
+			return Fail(error, KYTY_SHADER_ERROR_WALK_FAILED, "specialization writer mismatch");
+		}
+	}
 	s.tables.clear();
 	for (const auto& t: snap.indirect_buffer_tables) {
 		s.tables.push_back({t.root_resource, t.header_word, Descriptors(t.entries),
@@ -1173,15 +1199,16 @@ kyty_shader_status kyty_shader_walk(const kyty_shader_plan* plan, const kyty_sha
 	}
 	s.forwards.clear();
 	for (const auto& [word, address]: snap.gpu_forward) s.forwards.push_back({word, 0, address});
-	s.reads.clear();
-	for (const auto& [address, bytes]: snap.specialization_reads) {
-		s.reads.push_back(address);
-		s.reads.push_back(bytes);
-	}
+	// (address, bytes) pairs of u64 are laid out as the flattened array the ABI promises.
+	static_assert(sizeof(snap.specialization_reads[0]) == 2 * sizeof(uint64_t) &&
+	              std::is_standard_layout_v<std::pair<uint64_t, uint64_t>>);
 	s.loads.clear();
-	for (const auto& [address, value]: s.scratch.loads) {
-		s.loads.push_back(address);
-		s.loads.push_back(value);
+	if ((input->flags & KYTY_SHADER_WALK_SKIP_LOADS) == 0) {
+		s.loads.resize(2 * s.scratch.loads.size());
+		for (size_t i = 0; i < s.scratch.loads.size(); ++i) {
+			s.loads[2 * i]     = s.scratch.loads[i].first;
+			s.loads[2 * i + 1] = s.scratch.loads[i].second;
+		}
 	}
 	*out                           = {};
 	out->buffers                   = Descriptors(snap.buffers);
@@ -1195,7 +1222,9 @@ kyty_shader_status kyty_shader_walk(const kyty_shader_plan* plan, const kyty_sha
 	out->indirect_tables           = s.tables.empty() ? nullptr : s.tables.data();
 	out->indirect_table_count      = static_cast<uint32_t>(s.tables.size());
 	out->specialization_read_count = static_cast<uint32_t>(snap.specialization_reads.size());
-	out->specialization_reads      = s.reads.empty() ? nullptr : s.reads.data();
+	out->specialization_reads      = snap.specialization_reads.empty()
+	                                     ? nullptr
+	                                     : reinterpret_cast<const uint64_t*>(snap.specialization_reads.data());
 	out->gpu_forward               = s.forwards.empty() ? nullptr : s.forwards.data();
 	out->gpu_forward_count         = static_cast<uint32_t>(s.forwards.size());
 	out->branch_union              = snap.branch_union ? 1u : 0u;
@@ -1203,9 +1232,9 @@ kyty_shader_status kyty_shader_walk(const kyty_shader_plan* plan, const kyty_sha
 	out->uniform_fill = {static_cast<uint32_t>(fill.kind), fill.resource,
 	                     {fill.group_stride[0], fill.group_stride[1], fill.group_stride[2]},
 	                     fill.words, fill.value, fill.bounded_elements};
-	out->specialization      = s.specialization_blob.data();
-	out->specialization_size = s.specialization_blob.size();
-	out->specialization_hash = XXH3_64bits(s.specialization_blob.data(), s.specialization_blob.size());
+	out->specialization      = s.spec_fast.n != 0 ? s.spec_fast.buf.data() : nullptr;
+	out->specialization_size = s.spec_fast.n;
+	out->specialization_hash = XXH3_64bits(s.spec_fast.buf.data(), s.spec_fast.n);
 	out->walker_loads        = s.loads.empty() ? nullptr : s.loads.data();
 	out->walker_load_count   = static_cast<uint32_t>(s.scratch.loads.size());
 	return KYTY_SHADER_OK;

@@ -64,7 +64,7 @@ extern "C" {
 
 /* ABI version: major changes break the ABI (struct layouts, semantics); minor adds functions. */
 #define KYTY_SHADER_ABI_MAJOR 1
-#define KYTY_SHADER_ABI_MINOR 1
+#define KYTY_SHADER_ABI_MINOR 2
 #define KYTY_SHADER_ABI_VERSION ((KYTY_SHADER_ABI_MAJOR << 16) | KYTY_SHADER_ABI_MINOR)
 
 /* ------------------------------------------------------------------------------------------- */
@@ -419,6 +419,9 @@ typedef void (*kyty_shader_heap_row_reject_fn)(void* user, uint64_t shader, uint
 /* Walk as a speculative (lookahead) thread: walker faults complete from the backing, failures are
  * not logged (IR::SetSrtSpeculativeThread, for the duration of the call). */
 #define KYTY_SHADER_WALK_SPECULATIVE                (1u << 2)
+/* ABI 1.2: leave walker_loads empty (walker_load_count still counts them): saves copying every
+ * load's (address, value) per walk when the caller does not use them. */
+#define KYTY_SHADER_WALK_SKIP_LOADS                 (1u << 3)
 
 typedef struct kyty_shader_walk_input {
 	uint32_t        struct_size;
