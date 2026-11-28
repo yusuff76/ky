@@ -1440,7 +1440,10 @@ uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& bu
 // descriptor view when the V# does not swizzle (BufferByteAddress).
 bool WideRawComponents(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
                        const MemoryResourceAccess& resource) {
-	if (!IR::WideLoadsEnabled() || mem.kind != IR::ResourceKind::Buffer || resource.physical_address ||
+	// Devices that bound descriptor accesses to the byte (Profile::robust_buffer_access) emit no
+	// range checks at all; the shared first dword needs one (wrapped offsets).
+	if (!IR::WideLoadsEnabled() || ctx.state.profile.robust_buffer_access ||
+	    mem.kind != IR::ResourceKind::Buffer || resource.physical_address ||
 	    resource.element_bits != 32u || resource.object_pointer == 0u) {
 		return false;
 	}
@@ -1455,19 +1458,41 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto scalar = [&] {
 		std::array<uint32_t, 4> values {};
 		if (components > 1u && WideRawComponents(ctx, mem, resource)) {
-			// KYTY_WIDE_LOADS: component c reads dword first + c. Equal to its own address
-			// (RebaseRawComponent) unless the guest byte offsets of one load wrap past 2^32; each
-			// dword keeps its own range check.
+			// KYTY_WIDE_LOADS: when the last dword is in range, component c is dword first + c
+			// (no byte offset of the load can wrap past 2^32 then: the range is below 2^30
+			// dwords), so the loads are adjacent and in bounds. Otherwise each component keeps
+			// its own address and range check (wrapped offsets, partial tails).
 			const auto first =
 			    DwordIndex(ctx, inst, RebaseRawComponent(mem, 0), resource.byte_offset);
+			const auto last = EmitAddU32(state, first, ConstantU32(state, components - 1u));
+			const auto fast = EmitMemoryElementInBounds(state, resource, last);
+			const auto wide_label = state.builder.AllocateId();
+			const auto tail_label = state.builder.AllocateId();
+			const auto merge      = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+			state.builder.AddFunction(spv::OpBranchConditional, fast, wide_label, tail_label);
+			EmitLabel(state, wide_label);
 			for (uint32_t component = 0; component < components; component++) {
-				const auto index =
-				    component == 0u ? first : EmitAddU32(state, first, ConstantU32(state, component));
-				values[component] = EmitDescriptorLoadOrZero(
-				    state, resource, EmitStorageElementInBounds(state, resource, index),
-				    [&]() { return LoadWordInBounds(ctx, resource, index); });
+				values[component] = LoadWordInBounds(
+				    ctx, resource,
+				    component == 0u ? first : EmitAddU32(state, first, ConstantU32(state, component)));
 			}
-			return ConstructU32Composite(state, components, values);
+			const auto wide      = ConstructU32Composite(state, components, values);
+			const auto wide_exit = state.current_label;
+			state.builder.AddFunction(spv::OpBranch, merge);
+			EmitLabel(state, tail_label);
+			for (uint32_t component = 0; component < components; component++) {
+				values[component] =
+				    LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource);
+			}
+			const auto tail      = ConstructU32Composite(state, components, values);
+			const auto tail_exit = state.current_label;
+			state.builder.AddFunction(spv::OpBranch, merge);
+			EmitLabel(state, merge);
+			const auto result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpPhi, TypeU32Composite(state, components), result, wide,
+			                          wide_exit, tail, tail_exit);
+			return result;
 		}
 		for (uint32_t component = 0; component < components; component++) {
 			values[component] =
