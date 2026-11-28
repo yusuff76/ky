@@ -2,6 +2,8 @@
 
 Never push to `main` unless the project owner explicitly asks you to push to `main` for the current task.
 
+Never push to the `grand-theft-shaders` branch of `flo/kyty` unless the project owner explicitly asks you to push to that branch for the current task.
+
 # Running GTA VI
 
 On NVIDIA GPUs, launch this project's Windows build of Kyty with `--redzone`, as Frozzy advised. `Launch.cmd` includes the flag.
