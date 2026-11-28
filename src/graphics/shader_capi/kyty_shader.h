@@ -64,7 +64,7 @@ extern "C" {
 
 /* ABI version: major changes break the ABI (struct layouts, semantics); minor adds functions. */
 #define KYTY_SHADER_ABI_MAJOR 1
-#define KYTY_SHADER_ABI_MINOR 0
+#define KYTY_SHADER_ABI_MINOR 1
 #define KYTY_SHADER_ABI_VERSION ((KYTY_SHADER_ABI_MAJOR << 16) | KYTY_SHADER_ABI_MINOR)
 
 /* ------------------------------------------------------------------------------------------- */
@@ -343,8 +343,21 @@ typedef int (*kyty_shader_read_fn)(void* user, uint64_t address, uint32_t* value
 typedef struct kyty_shader_image_heap_request {
 	uint64_t base, size, step, first, count;
 	uint32_t root_image;
-	uint32_t reserved;
+	/* ABI 1.1 (0 before): the root as the host's heap views key it (IR::ImageHeapResource of the
+	 * request's root): bits 0-7 image dimension (Decoder::ImageDimension), bit 8
+	 * unfiltered_access_only, bit 9 depth_compare, bit 10 r128, bit 31 set when valid. Pass it to
+	 * kyty_shader_image_heap_kind. */
+	uint32_t root_key;
 } kyty_shader_image_heap_request;
+#define KYTY_SHADER_HEAP_ROOT_VALID (1u << 31)
+
+/* ABI 1.1: IR::ImageHeapKind, the translator's classification of one heap table entry for a root
+ * (root_key from kyty_shader_image_heap_request): 0 = the entry reads as null (rejected, other
+ * dimension, needs conversion; *value is then zeroed like the host's heap does), else
+ * 1 + 2 * numeric class + cube. value->dword_count should be 8 (a T# as the heap reads it, the
+ * upper 4 dwords zero for r128 roots). Pure function of its inputs; any thread. Returns 0 for an
+ * invalid root_key. */
+KYTY_SHADER_API uint32_t kyty_shader_image_heap_kind(uint32_t root_key, kyty_shader_descriptor* value);
 /* IR::ImageHeapView. kinds must stay valid until the walk call returns. */
 typedef struct kyty_shader_image_heap_view {
 	uint64_t                      slots;      /* device address of one slot word per heap dword */

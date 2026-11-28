@@ -842,6 +842,12 @@ bool ReadWalkMemory(void* userdata, uint64_t address, std::span<uint32_t> values
 	       memory->read(memory->user, address, values.data(), static_cast<uint32_t>(values.size())) != 0;
 }
 
+// The fields IR::ImageHeapResource keeps of a heap root (the host's view identity).
+uint32_t HeapRootKey(const IR::ImageResource& root) {
+	return (static_cast<uint32_t>(root.dimension) & 0xffu) | (root.unfiltered_access_only ? 1u << 8u : 0u) |
+	       (root.depth_compare ? 1u << 9u : 0u) | (root.r128 ? 1u << 10u : 0u) | KYTY_SHADER_HEAP_ROOT_VALID;
+}
+
 struct ImageHeapAdapter final: IR::ImageHeapSource {
 	kyty_shader_image_heap_fn                    fn   = nullptr;
 	void*                                        user = nullptr;
@@ -851,6 +857,7 @@ struct ImageHeapAdapter final: IR::ImageHeapSource {
 	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
 		kyty_shader_image_heap_request c {request.base, request.size, request.step, request.first,
 		                                  request.count, UINT32_MAX, 0};
+		if (request.root != nullptr) c.root_key = HeapRootKey(*request.root);
 		const auto& images = plan->info.images;
 		if (request.root != nullptr && request.root >= images.data() &&
 		    request.root < images.data() + images.size()) {
@@ -1122,6 +1129,22 @@ kyty_shader_status kyty_shader_set_walker_guard(const uint16_t* counts, uint64_t
 	IR::SetSrtWalkerGuard(counts, slot_count, GuardTrampoline);
 	IR::SetSrtWalkerGuardMode(IR::SrtWalkerGuardMode::On);
 	return KYTY_SHADER_OK;
+}
+
+uint32_t kyty_shader_image_heap_kind(uint32_t root_key, kyty_shader_descriptor* value) {
+	if (value == nullptr || (root_key & KYTY_SHADER_HEAP_ROOT_VALID) == 0u) return 0u;
+	IR::ImageResource root;
+	root.dimension              = static_cast<decltype(root.dimension)>(root_key & 0xffu);
+	root.unfiltered_access_only = (root_key & (1u << 8u)) != 0u;
+	root.depth_compare          = (root_key & (1u << 9u)) != 0u;
+	root.r128                   = (root_key & (1u << 10u)) != 0u;
+	IR::DescriptorValue v;
+	static_assert(sizeof(v) == sizeof(*value) && offsetof(IR::DescriptorValue, dword_count) ==
+	                                                 offsetof(kyty_shader_descriptor, dword_count));
+	std::memcpy(&v, value, sizeof(v));
+	const auto kind = IR::ImageHeapKind(IR::ImageHeapResource(root, 0u), v);
+	std::memcpy(value, &v, sizeof(v));
+	return kind;
 }
 
 uint32_t kyty_shader_walker_fault_load_length(uint64_t rip) {
