@@ -15,5 +15,12 @@ cd runtime
 set "KYTY_SAVE_DIR=%CD%\saves"
 set "KYTY_FRAME_COST=1"
 set "KYTY_GPU_BREADCRUMBS=1"
+rem This combination reached the first in-game scene on the RTX 5060 Ti.
+set "KYTY_SHADER_LOOP_LIMIT=65536"
+set "KYTY_SHADER_LOOP_HASH="
+set "KYTY_SUBGROUP_STAGE_SIZE=1"
+set "KYTY_DISPATCH_LIMITS=1"
+set "KYTY_RECIPE_THREADS=2"
+set "KYTY_STORE_DECODE_THREADS=2"
 call "..\RunLimited.cmd" "..\build\kyty_emulator.exe" --game "..\game" --amd-cpu --redzone --no-splash --gpu 2 --precompile-threads 12 >"..\logs\game.txt" 2>&1
 exit /b %errorlevel%
