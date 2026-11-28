@@ -242,6 +242,26 @@ std::vector<uint32_t> AddressUserDataSources(Value root) {
 // Whether a dword of a V# derives from memory the shader reads, within a bounded walk of its
 // operands (as AddressUserDataSources(), through Phis): the GPU computes such a V#. One whose
 // dwords all come from user data is the host's to bind, as a buffer a loop carries for instance.
+bool HasDynamicScalarTableRead(const Inst& handle) {
+	std::vector<const Inst*> pending;
+	std::vector<const Inst*> visited;
+	for (size_t index = 0; index < handle.NumArgs(); ++index)
+		pending.push_back(handle.Arg(index).Resolve().TryInstruction());
+	while (!pending.empty()) {
+		const auto* inst = pending.back();
+		pending.pop_back();
+		if (inst == nullptr || std::ranges::find(visited, inst) != visited.end()) continue;
+		if (visited.size() >= 256u) return false;
+		visited.push_back(inst);
+		if (inst->GetOpcode() == ValueOpcode::ReadConstBuffer && inst->NumArgs() == 2u &&
+		    !inst->Arg(1).Resolve().IsImmediate())
+			return true;
+		for (size_t index = 0; index < inst->NumArgs(); ++index)
+			pending.push_back(inst->Arg(index).Resolve().TryInstruction());
+	}
+	return false;
+}
+
 bool DerivesFromMemory(const Inst& handle) {
 	constexpr size_t         MaxVisited = 256;
 	std::vector<const Inst*> visited;
@@ -793,6 +813,7 @@ private:
 		bool split_offsets = false;
 		bool retain_reads = false;
 		bool table_indexed = false;
+		bool                       keyed_raw_write  = false;
 		const Inst* table_read = nullptr;
 		const Inst* selection_anchor = nullptr;
 	};
@@ -4319,6 +4340,7 @@ private:
 		    first_access == ValueOpcode::StoreBufferU32 ||
 		    (GpuSelectedWritesEnabled() && (first_access == ValueOpcode::BufferAtomicIAdd32 ||
 		                                    first_access == ValueOpcode::BufferAtomicOr32));
+		plan.keyed_raw_write = legacy_store;
 		const auto indexed = m_program.memory_info[handle.Uses().front().user->Flags<MemoryFlags>().index].idxen;
 		for (const auto& use: handle.Uses()) {
 			const auto& inst = *use.user;
@@ -5823,6 +5845,34 @@ private:
 		if (buffer != BufferAccess::None) {
 			handle = inst.Arg(0).Resolve().TryInstruction();
 			const auto* indirect = handle == nullptr ? nullptr : FindIndirectDescriptor(*handle);
+			const auto  address_write_fallback = [&] {
+                if (m_program.stage != ShaderType::Compute || memory.kind != ResourceKind::Buffer ||
+                    !memory.SupportsIndirectBufferWrite(op) || !DerivesFromMemory(*handle) ||
+                    !CollectUserDataBase(*handle))
+                    return false;
+                // A raw DWORD store or 32-bit integer atomic through a V# the GPU computes from a
+                // base in user data and fields it loads: it writes guest memory by device address,
+                // with the V#'s own bounds checked on the GPU. (Port of TheCruZ's d002d3e2 and
+                // eb965965, KytyPS5 PR #2469 line.)
+                m_program.has_address_writes            = true;
+                m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+                return true;
+			};
+			const auto* planned_indirect =
+			    indirect != nullptr && m_sources[indirect->source].indirect_descriptor
+			        ? &*m_sources[indirect->source].indirect_descriptor
+			        : nullptr;
+			const bool unproven_keyed_write =
+			    indirect != nullptr && indirect->keyed_raw_write &&
+			    (planned_indirect == nullptr || (!planned_indirect->table_maximum.has_value() &&
+			                                     planned_indirect->key_count.IsEmpty()));
+			if (handle != nullptr && GpuSelectedWritesEnabled() && buffer != BufferAccess::Read &&
+			    IndirectBufferAccess(inst) && HasDynamicScalarTableRead(*handle) &&
+			    (!memory.idxen || unproven_keyed_write)) {
+				if (address_write_fallback()) return;
+				Fail(flags.pc, "buffer descriptor is not a valid runtime value; keyed raw writes "
+				               "require indexed access and a proven descriptor bound");
+			}
 			if (indirect != nullptr) {
 				source = indirect->source;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
@@ -5834,19 +5884,7 @@ private:
 					return;
 				}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
-				if (source == UINT32_MAX && m_program.stage == ShaderType::Compute &&
-				    memory.kind == ResourceKind::Buffer && memory.SupportsIndirectBufferWrite(op) &&
-				    DerivesFromMemory(*handle) && CollectUserDataBase(*handle)) {
-					// A raw DWORD store or 32-bit integer atomic through a V# the GPU computes from a
-					// base in user data and
-					// fields it loads (a record count or offset only the GPU knows): it writes guest
-					// memory by device address, like a FLAT store, with the V#'s own bounds checked
-					// on the GPU. Only memory that a cached buffer holds is written. (Port of
-					// TheCruZ's d002d3e2 and eb965965, KytyPS5 PR #2469 line.)
-					m_program.has_address_writes            = true;
-					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
-					return;
-				}
+				if (source == UINT32_MAX && address_write_fallback()) return;
 				if (source == UINT32_MAX) {
 					if (FiniteBufferDescriptorsEnabled()) {
 						Fail(flags.pc, DiagnoseBufferDescriptorFailure(*handle, inst, memory));
