@@ -1,4 +1,5 @@
 #include "graphics/frameCapture.h"
+#include "graphics/psviGold.h"
 
 #include "common/common.h"
 #include "common/compilePause.h"
@@ -550,6 +551,9 @@ private:
 					return;
 				}
 			}
+			// KYTY_PSVI_GOLD: the host images as the snapshot's GPU state, and the captured frames'
+			// pass images from here on.
+			if (PsviGold::Enabled()) PsviGold::CaptureStart(m_directory, m_frames, true);
 			gpu.MarkPacketEpoch(); // on the GPU thread
 			for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) {
 				m_baseline[queue]        = gpu.AcceptedSubmissions(queue);
@@ -590,8 +594,13 @@ private:
 	}
 
 	// GPU buffer writes go back to guest memory, so the snapshot holds what the GPU made.
+	// KYTY_FRAME_CAPTURE_FLUSH: 2 (the default with KYTY_PSVI_GOLD=1) also compares every buffer the
+	// cache holds with guest memory and writes back what differs (stores through device addresses
+	// are not tracked as GPU writes, and a frame reads what earlier frames left there; REPLAYFIX
+	// d7be9738); 1 (default) the tracked writes only; 0 nothing.
 	void FlushGpuWrites() {
-		if (EnvNumber("KYTY_FRAME_CAPTURE_FLUSH", 1) == 0) return;
+		const auto mode = EnvNumber("KYTY_FRAME_CAPTURE_FLUSH", PsviGold::Enabled() ? 2 : 1);
+		if (mode == 0) return;
 		auto* renderer = AgcRenderer();
 		if (renderer == nullptr) return;
 		const auto ranges = Memory::CaptureRanges();
@@ -607,6 +616,27 @@ private:
 				}
 			}
 		});
+		if (mode < 2) return;
+		const auto                     started = NowNs();
+		BufferCache::CaptureFlushStats stats;
+		renderer->GetGpu().SendCommandSync([&] {
+			Common::LockGuard lock(renderer->GetMutex());
+			stats = renderer->GetBufferCache().FlushAllForCapture();
+		});
+		const double seconds = static_cast<double>(NowNs() - started) / 1e9;
+		std::fprintf(stderr,
+		             "[frame-capture] full GPU buffer flush: %" PRIu64 " buffers, %.1f GiB compared, %" PRIu64
+		             " pages written back (untracked GPU writes), %" PRIu64 " kept (CPU-modified), %" PRIu64
+		             " overlapping, %.1f s\n",
+		             stats.buffers, static_cast<double>(stats.bytes) / (1u << 30u), stats.pages_written,
+		             stats.pages_cpu, stats.pages_overlap, seconds);
+		PsviGold::NoteBufferFlush(stats.buffers, stats.bytes, stats.pages_written, stats.pages_cpu,
+		                          stats.pages_overlap, seconds);
+		// The ranges written back, for checking a capture offline (inspect the snapshot there).
+		std::ofstream flushed(m_directory / "flushed.txt");
+		for (const auto& [address, bytes]: stats.ranges) {
+			flushed << fmt::format("0x{:x} 0x{:x}\n", address, bytes);
+		}
 	}
 
 	bool Snapshot(Range& range) {
@@ -2168,6 +2198,11 @@ void RunReplay(const ReplayOptions& options) {
 			Pacing pacing;
 			pacing.paced = paced;
 			gpu.SendCommandSync([&] { gpu.MarkPacketEpoch(); });
+			// KYTY_PSVI_GOLD=1 in a replay (first pass): golden passes of the replayed frames into
+			// <replay-out>/gold (the replay has no start suspend point and ends without one).
+			if (pass == 0 && PsviGold::Enabled()) {
+				gpu.SendCommandSync([&] { PsviGold::CaptureStart(options.output / "gold", UINT32_MAX, false); });
+			}
 			for (uint32_t queue = 0; queue < GuestGpu::PacingQueues; queue++) {
 				pacing.submissions[queue] = gpu.AcceptedSubmissions(queue);
 				pacing.packets[queue]     = gpu.ExecutedPackets(queue);
@@ -2357,6 +2392,7 @@ void RunReplay(const ReplayOptions& options) {
 				gpu.SetPacketLimit(queue, UINT64_MAX);
 			}
 			const bool finished = WaitForGpu();
+			if (pass == 0 && PsviGold::Window()) gpu.SendCommandSync([] { PsviGold::CaptureEnd(); });
 			if (!finished) {
 				// A further pass or the image would only show what the unfinished frame left.
 				std::printf("[replay] the GPU did not finish the recorded commands:\n%s",

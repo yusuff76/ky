@@ -300,6 +300,9 @@ struct Pending {
 struct State {
 	std::mutex  mutex;
 	bool        open = false;
+	// Windowed (PSVI gold): records only while `window` is set.
+	bool              gated = false;
+	std::atomic<bool> window {false};
 	std::string dir;
 	bool        full = false;
 	bool        snapshots = false;
@@ -740,6 +743,7 @@ void WriteHeader(const State& g) {
 	     ", \"snapshots\": " + std::string(g.snapshots ? "true" : "false") +
 	     ", \"cpu_only_replay\": " + std::string(std::getenv("KYTY_REPLAY_CPU_ONLY") != nullptr ? "true" : "false") +
 	     ", \"null_gpu\": " + std::string(std::getenv("KYTY_NULL_GPU") != nullptr ? "true" : "false") + "},\n";
+	if (g.gated) s += "  \"window\": \"capture\",\n";
 	s += "  \"endianness\": \"little\",\n";
 	s += "  \"sentinels\": {\"none64\": \"0xffffffffffffffff\", \"none32\": \"0xffffffff\", \"status_unknown\": 65535},\n";
 	s += "  \"hash\": \"XXH3_64bits seed 0; cx/sh/uc: over the u32 array as LE bytes; written: over cx_written||sh_written||uc_written (1 byte per register, 0/1); program_key: over u32 stage,u64 code_hash,u32 user_data_count,u32 static_state[]; snapshot/specialization: over the CORE/SPECIALIZATION blobs\",\n";
@@ -873,12 +877,13 @@ void FinishAtExit() {
 }
 
 bool Active() {
-	return t_cp && G().open;
+	auto& g = G();
+	return t_cp && g.open && (!g.gated || g.window.load(std::memory_order_relaxed));
 }
 
 Pending* Current() {
 	auto& g = G();
-	return (t_cp && g.open && g.pending.active && g.pending.is_op) ? &g.pending : nullptr;
+	return (Active() && g.pending.active && g.pending.is_op) ? &g.pending : nullptr;
 }
 
 } // namespace
@@ -892,6 +897,11 @@ void Init() {
 	g.dir       = dir;
 	g.full      = [] { const char* v = std::getenv("KYTY_PSVI_ORACLE_FULL"); return v != nullptr && v[0] == '1'; }();
 	g.snapshots = [] { const char* v = std::getenv("KYTY_PSVI_ORACLE_SNAPSHOTS"); return v != nullptr && v[0] == '1'; }();
+	g.gated     = [] {
+        const char* gold    = std::getenv("KYTY_PSVI_GOLD");
+        const char* capture = std::getenv("KYTY_FRAME_CAPTURE");
+        return gold != nullptr && gold[0] == '1' && capture != nullptr && capture[0] != '\0';
+	}();
 	std::error_code ec;
 	std::filesystem::create_directories(g.dir, ec);
 	const auto open = [&](const char* name) {
@@ -931,6 +941,32 @@ void Finish() {
 	}
 	g.ops = g.segments = g.sync = g.snaps = nullptr;
 	WriteSummaryLocked(g, true);
+}
+
+void SetWindow(bool open) {
+	auto& g = G();
+	std::scoped_lock lock(g.mutex);
+	if (!g.open || !g.gated || g.window.load(std::memory_order_relaxed) == open) return;
+	g.window.store(open, std::memory_order_relaxed);
+	if (!open) {
+		g.pending.active = false;
+		for (FILE* file: {g.ops, g.segments, g.sync, g.snaps}) {
+			if (file != nullptr) std::fflush(file);
+		}
+		WriteSummaryLocked(g, false);
+	}
+}
+
+uint64_t NextOrdinal() {
+	auto& g = G();
+	if (!g.open) return UINT64_MAX;
+	return g.ops_count;
+}
+
+uint32_t FrameIndex() {
+	auto& g = G();
+	if (!g.open) return UINT32_MAX;
+	return g.frame;
 }
 
 void BeginSubmission(uint32_t queue, const uint32_t* commands) {

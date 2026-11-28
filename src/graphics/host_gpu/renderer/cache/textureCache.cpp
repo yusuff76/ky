@@ -508,6 +508,21 @@ void TextureCache::DetachImage(ImageId id) {
 	UnregisterImage(id);
 }
 
+std::vector<std::pair<ImageId, uint64_t>> TextureCache::GoldImages() {
+	std::scoped_lock                          lock {m_lock};
+	std::vector<std::pair<ImageId, uint64_t>> images;
+	m_slot_images.ForEach([&](ImageId id, Image& image) {
+		if (image.registered) images.emplace_back(id, image.serial);
+	});
+	return images;
+}
+
+Image* TextureCache::GoldImage(ImageId id, uint64_t serial) {
+	std::scoped_lock lock {m_lock};
+	auto*            image = m_slot_images.try_get(id);
+	return image != nullptr && (serial == UINT64_MAX || image->serial == serial) ? image : nullptr;
+}
+
 void TextureCache::FreeImage(ImageId id) {
 	m_slot_images[id].ClearGpuModified();
 	DeleteImage(id);

@@ -1760,6 +1760,19 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
 	return OK;
 }
 
+bool VideoOutBufferImage(int handle, int index, Graphics::ImageInfo* info) {
+	auto* cfg = DriverState().Get(handle);
+	if (cfg == nullptr || info == nullptr) return false;
+	Common::LockGuard lock(cfg->mutex);
+	if (index < 0 || IsSpecialBufferIndex(index) ||
+	    static_cast<size_t>(index) >= std::size(cfg->buffers) || !cfg->buffers[index].Occupied()) {
+		return false;
+	}
+	const auto& surface = cfg->buffers[index];
+	*info               = cfg->groups[surface.group_index].ImageInfo(surface);
+	return true;
+}
+
 bool VideoOutCurrentImage(int handle, Graphics::ImageInfo* info) {
 	auto* cfg = DriverState().Get(handle);
 	if (cfg == nullptr || info == nullptr) return false;

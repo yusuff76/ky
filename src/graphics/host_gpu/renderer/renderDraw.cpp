@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/command_processor/psviOracle.h"
+#include "graphics/psviGold.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
@@ -1215,6 +1216,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 		return false;
 	}
+	// KYTY_PSVI_GOLD: a different target set ends a pass; its targets are read back here, before
+	// this draw records anything that uses its own.
+	if (PsviGold::Window()) PsviGold::Targets(targets);
 
 	return true;
 }

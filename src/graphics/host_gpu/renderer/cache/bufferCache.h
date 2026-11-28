@@ -155,6 +155,20 @@ public:
 	// After a draw, dispatch, fill or copy is recorded: the ranges bound for writing since the last
 	// call, and address writes noted since, belong to the current command buffer.
 	void RecordPendingWrites();
+	// Frame capture (KYTY_FRAME_CAPTURE_FLUSH=2, the default with KYTY_PSVI_GOLD=1), GPU thread,
+	// before the snapshot: copies every buffer the cache holds (not only the bytes it tracks as
+	// GPU-written: stores through device addresses are not tracked) back to the host and writes
+	// each page whose GPU copy differs from guest memory there, except pages the CPU changed since
+	// their upload. Slow (all buffers, synchronously). After REPLAYFIX d7be9738.
+	struct CaptureFlushStats {
+		uint64_t buffers       = 0;
+		uint64_t bytes         = 0; // compared
+		uint64_t pages_written = 0; // GPU copy differed from guest memory and was written
+		uint64_t pages_cpu     = 0; // differed, but the CPU changed the page: kept
+		uint64_t pages_overlap = 0; // written before by another buffer with other bytes
+		std::vector<std::pair<uint64_t, uint64_t>> ranges; // written: address, bytes (merged)
+	};
+	[[nodiscard]] CaptureFlushStats FlushAllForCapture();
 	// A program with address writes is bound; its writes can reach any range.
 	void NoteAddressWrites() noexcept { m_address_writes_pending = true; }
 	// At the end of a draw, dispatch, fill or copy: submits the command buffer when the operation

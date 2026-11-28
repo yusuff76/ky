@@ -76,6 +76,11 @@ public:
 		return image;
 	}
 	void MarkGpuWritten(ImageId id);
+	// PSVI gold (graphics/psviGold.cpp), GPU thread: the registered images as (id, serial), and an
+	// image by id while its slot still holds that serial (UINT64_MAX: any; a parked image included),
+	// else nullptr. Neither touches the LRU order.
+	[[nodiscard]] std::vector<std::pair<ImageId, uint64_t>> GoldImages();
+	[[nodiscard]] Image*                                    GoldImage(ImageId id, uint64_t serial);
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);

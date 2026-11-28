@@ -54,6 +54,8 @@ void                          VideoOutShutdown();
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus);
 // The image of the buffer a port shows now (frame capture replay); false if it shows none.
 bool VideoOutCurrentImage(int handle, Graphics::ImageInfo* info);
+// The image of buffer `index` of the port (PSVI gold: the buffer a GPU flip shows).
+bool VideoOutBufferImage(int handle, int index, Graphics::ImageInfo* info);
 
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);

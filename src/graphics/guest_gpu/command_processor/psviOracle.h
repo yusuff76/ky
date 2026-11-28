@@ -61,6 +61,14 @@ enum Status : uint32_t {
 void Init();
 // Flushes and closes the files and prints the counters (also at exit; safe to call again).
 void Finish();
+// PSVI gold (graphics/psviGold.cpp): with KYTY_PSVI_GOLD=1 and a live frame capture
+// (KYTY_FRAME_CAPTURE) the dump is windowed: nothing is recorded while the window is closed, so op
+// ordinals, frames and flips count from the capture start. GPU command thread.
+void SetWindow(bool open);
+// Ops recorded so far: during a draw or dispatch the ordinal it gets. UINT64_MAX when off.
+[[nodiscard]] uint64_t NextOrdinal();
+// Suspend points recorded so far (the frame_index of the next op). UINT32_MAX when off.
+[[nodiscard]] uint32_t FrameIndex();
 
 // Command processor (graphicsRun.cpp).
 void BeginSubmission(uint32_t queue, const uint32_t* commands);

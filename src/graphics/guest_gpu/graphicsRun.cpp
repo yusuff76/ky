@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/psviGold.h"
 #include "graphics/host_gpu/renderer/cache/srtReadStats.h"
 #include "graphics/host_gpu/renderer/cache/readbackOrigin.h"
 
@@ -857,7 +858,9 @@ bool GuestGpu::Process(Submission& submission) {
 				m_renderer.RunGarbageCollector();
 			}
 			cp.BufferFlush();
+			if (PsviGold::Window()) PsviGold::SuspendPointBegin();
 			if (PsviOracle::On()) PsviOracle::SuspendPoint();
+			if (PsviGold::Window()) PsviGold::SuspendPointEnd();
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
@@ -1783,6 +1786,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
 	GetScheduler().Flush();
+	if (PsviGold::Window()) PsviGold::Flip(handle, index);
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
@@ -1797,6 +1801,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
+	if (PsviGold::Window()) PsviGold::CpuFlip();
 }
 
 bool GuestGpu::IsGpuThread() noexcept {

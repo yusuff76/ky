@@ -26,6 +26,20 @@ The folder gets `ranges.bin`, `snapshot.bin`, `calls.bin`, `header.json`, a copy
 `param.json`, and `reference.png` / `reference.rgba`: the display image the game showed when the
 capture ended.
 
+## Golden data for another backend (PSVI)
+
+`KYTY_PSVI_GOLD=1` with a capture adds, inside the capture folder: the full GPU buffer
+write-back before the snapshot (`KYTY_FRAME_CAPTURE_FLUSH` defaults to 2: every cached buffer is
+compared with guest memory, so stores through device addresses are in the snapshot; `flushed.txt`),
+`gpu-state/` (every host image with GPU-produced contents at the capture start: the cache's key,
+the Vulkan format and raw texels of all mips/layers), and `golden/` (the render targets at every
+pass boundary of the captured frames and the display buffer at every flip, indexed by the op
+ordinals of the oracle dump `KYTY_PSVI_ORACLE`, which is limited to the captured frames).
+`KYTY_PSVI_GOLD_PASSES=all|every:N|3,5,10-20` and `KYTY_PSVI_GOLD_MAX_MB` (default 12000) bound
+the size; `KYTY_PSVI_GOLD_STATE=all|0` widens or skips `gpu-state/`. In a replay the switch writes
+`<replay-out>/gold`. `tools/replay/gold_dump.py DIR summary|passes|state|export|verify` reads it
+(standard library only). Format: workers/PSVIGOLD/NOTES.md.
+
 ## Replay
 
 ```

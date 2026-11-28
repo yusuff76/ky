@@ -37,6 +37,7 @@
 #include <memory>
 #include <optional>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -2496,6 +2497,87 @@ void BufferCache::RunGarbageCollector() {
 
 void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
+}
+
+BufferCache::CaptureFlushStats BufferCache::FlushAllForCapture() {
+	CaptureFlushStats stats;
+	constexpr uint64_t Chunk = uint64_t {4} << 20u;
+	std::unordered_map<uint64_t, uint64_t> written; // page -> hash of the bytes written there
+	std::vector<uint8_t> guest(TRACKER_PAGE_SIZE);
+	// Nothing here creates or merges buffers, but copy the ids first anyway.
+	std::vector<BufferId> ids;
+	ids.reserve(m_buffers.size());
+	for (const auto& [address, id]: m_buffers) {
+		ids.push_back(id);
+	}
+	for (const auto id: ids) {
+		auto& buffer = m_slot_buffers[id];
+		if (buffer.IsZeroCopy()) {
+			// GPU writes land in guest memory itself; only let them finish.
+			static_cast<void>(ResolveZeroCopy(buffer, true));
+			continue;
+		}
+		const uint64_t base = buffer.CpuAddress();
+		const uint64_t size = buffer.Size();
+		stats.buffers++;
+		for (uint64_t offset = 0; offset < size; offset += Chunk) {
+			const uint64_t bytes    = std::min(Chunk, size - offset);
+			auto           download = m_download_buffer.MapDownload(bytes, 64);
+			auto&          command  = m_scheduler.Current();
+			command.EndRendering();
+			const auto native = command.Handle();
+			vk::BufferMemoryBarrier before {};
+			before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+			before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
+			before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			before.buffer              = buffer.Handle();
+			before.offset              = offset;
+			before.size                = bytes;
+			native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+			                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
+			                       nullptr);
+			const vk::BufferCopy copy {offset, download.offset, bytes};
+			native.copyBuffer(buffer.Handle(), download.buffer->Handle(), 1, &copy);
+			auto after          = before;
+			after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+			after.buffer        = download.buffer->Handle();
+			after.offset        = download.offset;
+			native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+			                       vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &after, 0,
+			                       nullptr);
+			m_scheduler.Finish();
+			download.buffer->Invalidate(download.offset, bytes);
+			stats.bytes += bytes;
+			for (uint64_t at = 0; at < bytes; at += TRACKER_PAGE_SIZE) {
+				const uint64_t page  = base + offset + at;
+				const uint64_t count = std::min<uint64_t>(TRACKER_PAGE_SIZE, bytes - at);
+				const auto*    gpu   = download.mapped + at;
+				if (!Libs::LibKernel::Memory::TryReadBacking(page, guest.data(), count) ||
+				    std::memcmp(guest.data(), gpu, count) == 0) {
+					continue;
+				}
+				if (m_memory_tracker.IsRegionCpuModified(page, count)) {
+					stats.pages_cpu++;
+					continue;
+				}
+				const auto hash = XXH3_64bits(gpu, count);
+				if (const auto [it, inserted] = written.emplace(page, hash); !inserted) {
+					if (it->second != hash) stats.pages_overlap++;
+					it->second = hash;
+				}
+				Libs::LibKernel::Memory::WriteBacking(page, gpu, count);
+				stats.pages_written++;
+				if (!stats.ranges.empty() && stats.ranges.back().first + stats.ranges.back().second == page) {
+					stats.ranges.back().second += count;
+				} else {
+					stats.ranges.emplace_back(page, count);
+				}
+			}
+		}
+	}
+	return stats;
 }
 
 void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size) {
