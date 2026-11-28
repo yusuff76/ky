@@ -7814,8 +7814,10 @@ void TestGpuSelectedWritesOff() {
     f.Emit(ValueOpcode::BufferAtomicOr32,
            {f.Buffer(words), lane, Value(0u), Value(0u), Value(1u), active},
            f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true, .coherent = true}, 0x60u));
-    CheckFatal([&] { f.PlanAndTrack(); }, "not a valid runtime value",
-               "switch-off keyed atomic planning changed legacy behavior");
+    f.PlanAndTrack();
+    Check(!f.program.has_address_writes &&
+              f.program.memory_info.back().kind == ResourceKind::Buffer,
+          "switch-off keyed atomic planning changed the upstream direct-descriptor behavior");
   }
 }
 
@@ -7874,9 +7876,9 @@ void TestGpuKeyedRawIndexedStore() {
   for (const auto access : {ValueOpcode::StoreBufferU32, ValueOpcode::BufferAtomicIAdd32,
                             ValueOpcode::BufferAtomicOr32}) {
     CheckFatal([&] { make(false, true, access); }, "not a valid runtime value",
-               "non-indexed raw access accepted a GPU key");
+               "non-indexed raw access selected a GPU descriptor table without a plan");
     CheckFatal([&] { make(true, false, access); }, "not a valid runtime value",
-               "indexed raw access accepted an unbounded GPU key");
+               "indexed raw access selected an unbounded GPU descriptor table");
   }
 }
 
