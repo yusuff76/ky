@@ -197,7 +197,7 @@ Prospero::BufferFormat StorageBufferFormat(const EmitterState& state, const IR::
 }
 
 bool EmptyIndirectBufferCandidate(const EmitterState& state, uint32_t resource) {
-	if (!IR::GpuSelectedWritesEnabled()) return false;
+	if (!IR::GpuSelectedWritesEnabled() && !IR::FiniteBufferDescriptorsEnabled()) return false;
 	const auto& buffer  = state.program.info.buffers[resource];
 	const auto& sources = state.program.descriptor_sources;
 	return buffer.packed_stride == 0u && buffer.source < sources.size() &&

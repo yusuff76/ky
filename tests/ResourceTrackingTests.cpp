@@ -8045,6 +8045,76 @@ void TestBranchSelectedDescriptorWord() {
   }
 }
 
+void TestFiniteBufferWritesOff() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  Fixture f;
+  auto* entry = f.block;
+  auto* alternate = f.AddBlock();
+  auto* merge = f.AddBlock();
+  entry->AddBranch(alternate);
+  entry->AddBranch(merge);
+  alternate->AddBranch(merge);
+  entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                       .true_block = alternate, .false_block = merge};
+  alternate->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+  merge->terminator.kind = CFG::TerminatorKind::Return;
+  std::array<Value, 4> words;
+  for (uint32_t word = 0; word < words.size(); ++word) {
+    auto& phi = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+    phi.AddPhiOperand(entry, Value(0x1000u + word));
+    phi.AddPhiOperand(alternate, Value(0x3000u + word));
+    words[word] = Value(&phi);
+  }
+  f.block = merge;
+  f.Emit(ValueOpcode::BufferAtomicIAdd32,
+         {f.Buffer(words), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+         f.AddMemory({.kind = ResourceKind::Buffer}, 0x20u));
+  CheckFatal([&] { f.PlanAndTrack(); }, "not a valid runtime value",
+             "switch-off finite buffer planning changed legacy behavior");
+}
+
+void TestFiniteBufferRefusalShapeAndRollback() {
+  Fixture rejected;
+  const auto lane = rejected.Emit(ValueOpcode::LaneId);
+  const auto active = rejected.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)});
+  const auto condition = rejected.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
+  const auto selected = rejected.Emit(ValueOpcode::SelectU32,
+      {condition, rejected.UserData(0u), rejected.UserData(4u)});
+  const auto wrapped = rejected.Emit(ValueOpcode::IAdd32, {selected, rejected.UserData(8u)});
+  std::array<Value, 4> words{
+      rejected.Emit(ValueOpcode::ReadFirstLane, {wrapped, active}),
+      Value(16u << 16u), Value(1u), Value(0x4dfacu)};
+  rejected.Emit(ValueOpcode::BufferAtomicIAdd32,
+      {rejected.Buffer(words), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+      rejected.AddMemory({.kind = ResourceKind::Buffer}, 0x40u));
+  const auto values_before = rejected.program.value_storage.size();
+  const auto sources_before = rejected.program.descriptor_sources.size();
+  const auto buffers_before = rejected.program.info.buffers.size();
+  const auto instructions_before =
+      std::ranges::distance(rejected.program.blocks.front()->Instructions());
+  CheckFatal([&] { rejected.PlanAndTrack(); }, "bad_dword=0",
+             "finite buffer refusal did not identify the non-finite descriptor word");
+  Check(rejected.program.value_storage.size() == values_before &&
+            rejected.program.descriptor_sources.size() == sources_before &&
+            rejected.program.info.buffers.size() == buffers_before &&
+            std::ranges::distance(rejected.program.blocks.front()->Instructions()) == instructions_before,
+        "rejected finite descriptor enumeration partially mutated the IR");
+  {
+    Fixture valid;
+    const auto choose = valid.Emit(ValueOpcode::IEqual32, {valid.Emit(ValueOpcode::LaneId), Value(0u)});
+    std::array<Value, 4> descriptors;
+    for (uint32_t word = 0; word < descriptors.size(); ++word)
+      descriptors[word] = valid.Emit(ValueOpcode::SelectU32,
+          {choose, Value(0x1000u + word), Value(0x3000u + word)});
+    valid.Emit(ValueOpcode::BufferAtomicIAdd32,
+        {valid.Buffer(descriptors), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+        valid.AddMemory({.kind = ResourceKind::Buffer}, 0x40u));
+    valid.PlanAndTrack();
+    Check(valid.program.info.buffers.size() == 1u,
+          "valid finite descriptor failed after a rejected scratch graph was destroyed");
+  }
+}
+
 void TestFiniteBufferAtomic() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   const auto Build = [](Fixture& fixture, ValueOpcode atomic, Value data) {
@@ -8126,6 +8196,148 @@ void TestFiniteBufferAtomic() {
   Build(wide, ValueOpcode::BufferAtomicIAdd64, Value(uint64_t{1}));
   CheckFatal([&] { wide.PlanAndTrack(); }, "not a valid runtime value",
              "finite buffer planning accepted a 64-bit atomic without candidate selection");
+}
+
+void TestFiniteBufferAtomicSelect() {
+  const auto build = [](Fixture& fixture, bool mismatched) {
+    const auto lane = fixture.Emit(ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
+    auto condition = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < words.size(); ++word) {
+      if (mismatched && word == 2u)
+        condition = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(1u)});
+      words[word] = fixture.Emit(ValueOpcode::SelectU32,
+          {condition, fixture.UserData(word), fixture.UserData(word + 4u)});
+    }
+    const auto handle = fixture.Buffer(words, 0x9a0);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Buffer;
+    fixture.Emit(ValueOpcode::BufferAtomicIAdd32,
+        {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+        fixture.AddMemory(memory, 0x9a0));
+    return handle;
+  };
+  Fixture fixture;
+  const auto handle = build(fixture, false);
+  fixture.PlanAndTrack();
+  const auto root = fixture.program.memory_info[0].resource;
+  const auto& finite = fixture.program
+      .descriptor_sources[fixture.program.info.buffers[root].source].indirect_descriptor;
+  Check(finite && finite->sources.size() == 2,
+        "two-way select between two buffer descriptors was not planned as finite");
+  const auto* selection = handle.Instruction()->Arg(0).TryInstruction();
+  const auto* key = selection == nullptr ? nullptr : selection->Arg(0).TryInstruction();
+  Check(selection != nullptr && selection->GetOpcode() == ValueOpcode::GetBufferResourceIndex &&
+            key != nullptr && key->GetOpcode() == ValueOpcode::SelectU32 &&
+            key->Arg(0).TryInstruction() != nullptr &&
+            key->Arg(0).TryInstruction()->GetOpcode() == ValueOpcode::IEqual32 &&
+            key->Arg(1).U32() == 0 && key->Arg(2).U32() == 1,
+        "finite buffer key does not follow the descriptor selects");
+  const std::array<uint32_t, 8> user_data{0x1000, 16u << 16u, 1, 0x4dfac,
+                                          0x3000, 16u << 16u, 1, 0x4dfac};
+  TestMemory memory;
+  const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                           .read_specialization_memory = ReadTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(ExtractResourcePlan(fixture.program), runtime, snapshot,
+                             specialization),
+        "finite buffer descriptors behind a select could not materialize");
+  ApplyResourceSpecialization(fixture.program, specialization);
+  const auto& candidates = fixture.program.info.buffers[root].indirect_resources;
+  Check(candidates.size() == 2 && snapshot.buffers[candidates[0]].dwords[0] == 0x1000 &&
+            snapshot.buffers[candidates[1]].dwords[0] == 0x3000,
+        "two-way select lost one of its descriptor candidates");
+
+  Fixture mismatched;
+  build(mismatched, true);
+  CheckFatal([&] { mismatched.PlanAndTrack(); },
+             "buffer descriptor is not a valid runtime value "
+             "(shape GetBufferResource->SelectU32->GetUserData",
+             "serial selects with different conditions were accepted as one finite descriptor");
+}
+
+void TestFiniteBufferAtomicNestedSelect() {
+  const auto build = [](Fixture& fixture, bool mismatched) {
+    const auto lane = fixture.Emit(ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
+    const auto outer = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
+    const auto inner = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(1u)});
+    std::array<Value, 4> words;
+    for (uint32_t word = 0; word < words.size(); ++word) {
+      const auto condition = mismatched && word == 2u
+          ? fixture.Emit(ValueOpcode::IEqual32, {lane, Value(2u)}) : inner;
+      const auto first = fixture.Emit(ValueOpcode::SelectU32,
+          {condition, fixture.UserData(word * 2u), fixture.UserData(word * 2u + 1u)});
+      const auto second = fixture.Emit(ValueOpcode::SelectU32,
+          {condition, fixture.UserData(word * 2u + 8u), fixture.UserData(word * 2u + 9u)});
+      words[word] = fixture.Emit(ValueOpcode::SelectU32, {outer, first, second});
+    }
+    const auto handle = fixture.Buffer(words, 0x9c0);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Buffer;
+    fixture.Emit(ValueOpcode::BufferAtomicIAdd32,
+        {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+        fixture.AddMemory(memory, 0x9c0));
+  };
+  Fixture fixture;
+  build(fixture, false);
+  fixture.PlanAndTrack();
+  const auto root = fixture.program.memory_info[0].resource;
+  const auto& finite = fixture.program
+      .descriptor_sources[fixture.program.info.buffers[root].source].indirect_descriptor;
+  Check(finite && finite->sources.size() == 4,
+        "select of selects with aligned inner conditions was not planned as finite");
+  Fixture mismatched;
+  build(mismatched, true);
+  CheckFatal([&] { mismatched.PlanAndTrack(); },
+             "buffer descriptor is not a valid runtime value "
+             "(shape GetBufferResource->SelectU32->SelectU32",
+             "serial selects with different inner conditions were merged");
+}
+
+void TestFiniteBufferBounds() {
+  const auto make = [](uint32_t selects, bool unique_candidates, uint32_t wrappers) {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto active = f.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)});
+    const auto predicate = f.Emit(ValueOpcode::ReadFirstLane, {lane, active});
+    std::vector<Value> conditions(selects + 1u);
+    for (uint32_t index = 1u; index <= selects; ++index)
+      conditions[index] = f.Emit(ValueOpcode::IEqual32, {predicate, Value(index)});
+    const auto descriptor = [](uint32_t index) {
+      const auto base = 0x1000u + index * 0x100u;
+      return std::array<Value, 4>{Value(base), Value(16u << 16u), Value(1u), Value(0x4dfacu)};
+    };
+    std::array<Value, 4> words = descriptor(0u);
+    for (uint32_t index = 1u; index <= selects; ++index) {
+      const auto candidate = descriptor(unique_candidates ? index : index & 1u);
+      for (uint32_t word = 0; word < words.size(); ++word)
+        words[word] = f.Emit(ValueOpcode::SelectU32,
+            {conditions[index], words[word], candidate[word]});
+    }
+    for (uint32_t index = 0; index < wrappers; ++index)
+      for (auto& word: words) word = f.Emit(ValueOpcode::IAdd32, {word, Value(0u)});
+    f.Emit(ValueOpcode::BufferAtomicIAdd32,
+        {f.Buffer(words), Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Buffer}, 0x40u));
+    f.PlanAndTrack();
+    return fixture;
+  };
+  Check(make(63u, true, 0u)->program.info.buffers.size() == 1u,
+        "sixty-four finite buffer candidates were not accepted");
+  CheckFatal([&] { make(64u, true, 0u); }, "exceeded_candidates_bound(>64)",
+             "sixty-five finite buffer candidates were accepted");
+  Check(make(64u, false, 0u)->program.info.buffers.size() == 1u,
+        "sixty-four finite buffer choices were not accepted");
+  CheckFatal([&] { make(65u, false, 0u); }, "exceeded_choices_bound(>64)",
+             "sixty-five finite buffer choices were accepted");
+  Check(make(1u, true, 16u)->program.info.buffers.size() == 1u,
+        "finite buffer expression at depth sixteen was not accepted");
+  CheckFatal([&] { make(1u, true, 17u); }, "depth_limit",
+             "finite buffer expression beyond depth sixteen was accepted");
 }
 
 void TestFiniteBufferSelection() {
@@ -10396,6 +10608,31 @@ int main(int argc, char **argv) {
       std::cout << "GPU-selected write switch-off tests passed\n";
       return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--finite-buffer-descriptors-only") == 0) {
+#ifdef _WIN32
+      _putenv_s("KYTY_FINITE_BUFFER_DESCRIPTORS", "1");
+#else
+      setenv("KYTY_FINITE_BUFFER_DESCRIPTORS", "1", 1);
+#endif
+      Run("finite buffer atomic", TestFiniteBufferAtomic);
+      Run("finite buffer select", TestFiniteBufferAtomicSelect);
+      Run("finite buffer nested select", TestFiniteBufferAtomicNestedSelect);
+      Run("finite buffer refusal", TestFiniteBufferRefusalShapeAndRollback);
+      Run("finite buffer bounds", TestFiniteBufferBounds);
+      std::cout << "finite buffer descriptor tests passed\n";
+      return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--finite-buffer-descriptors-off-only") == 0) {
+#ifdef _WIN32
+      _putenv_s("KYTY_FINITE_BUFFER_DESCRIPTORS", "0");
+#else
+      setenv("KYTY_FINITE_BUFFER_DESCRIPTORS", "0", 1);
+#endif
+      Run("finite buffer writes off", TestFiniteBufferWritesOff);
+      Run("legacy finite buffer selection", TestFiniteBufferSelection);
+      std::cout << "finite buffer descriptor switch-off tests passed\n";
+      return 0;
+    }
     Run("dense buffers", TestDenseBufferTracking);
     Run("compute buffer fill", TestComputeBufferFill);
     Run("scalar/vector alias", TestScalarAndVectorBufferAlias);
@@ -10447,6 +10684,7 @@ int main(int argc, char **argv) {
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);
     Run("GPU-selected writes off", TestGpuSelectedWritesOff);
+    Run("finite buffer writes off", TestFiniteBufferWritesOff);
     Run("guarded carried buffer key", TestGuardedCarriedBufferKey);
     Run("packed scalar buffer selection", TestPackedScalarBufferSelection);
     Run("conditional sampler phi", TestConditionalSamplerPhi);
