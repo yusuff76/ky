@@ -5858,14 +5858,16 @@ private:
 			const auto* indirect = handle == nullptr ? nullptr : FindIndirectDescriptor(*handle);
 			const auto  address_write_fallback = [&] {
 				if (m_program.stage != ShaderType::Compute || memory.kind != ResourceKind::Buffer ||
-				    m_address_writes || !memory.SupportsIndirectBufferWrite(op) ||
+				    (GpuSelectedWritesEnabled() && m_address_writes) ||
+				    !memory.SupportsIndirectBufferWrite(op) ||
 				    !DerivesFromMemory(*handle) || !CollectUserDataBase(*handle))
 					return false;
 				// A raw DWORD store or 32-bit integer atomic through a V# the GPU computes from a
 				// base in user data and fields it loads: it writes guest memory by device address,
 				// with the V#'s own bounds checked on the GPU. (Port of TheCruZ's d002d3e2 and
-				// eb965965, KytyPS5 PR #2469 line.) Only trusted while nothing else in the shader
-				// can rewrite the memory those fields were loaded from.
+				// eb965965, KytyPS5 PR #2469 line.) With KYTY_GPU_SELECTED_WRITES=1 it is only trusted
+				// while nothing else in the shader can rewrite the memory those fields were loaded
+				// from (m_address_writes); switched off, main's rule applies unchanged.
 				m_program.has_address_writes            = true;
 				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 				return true;
