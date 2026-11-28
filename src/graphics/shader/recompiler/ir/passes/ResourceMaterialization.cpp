@@ -2105,7 +2105,9 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 					        program, base.source, i, 4u, 4u, observed, snapshot, snapshot.buffers,
 					        specialization.buffers,
 					        [&](DescriptorValue& value) {
-						        if ((GpuSelectedWritesEnabled() || FiniteBufferDescriptorsEnabled()) &&
+						        ShaderBufferResource candidate;
+						        if (!base.formatted && DecodeBufferDescriptor(value, candidate) &&
+						            candidate.OutOfBounds() != 3u && (GpuSelectedWritesEnabled() || FiniteBufferDescriptorsEnabled()) &&
 						            !source->indirect_descriptor->sources.empty()) {
 							        reject_reason = nullptr;
 							        return true;

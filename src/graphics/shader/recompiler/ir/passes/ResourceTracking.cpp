@@ -4341,8 +4341,9 @@ private:
 		    first_access == ValueOpcode::StoreBufferU32 ||
 		    (GpuSelectedWritesEnabled() && (first_access == ValueOpcode::BufferAtomicIAdd32 ||
 		                                    first_access == ValueOpcode::BufferAtomicOr32));
-		plan.keyed_raw_write = legacy_store;
-		const auto indexed = m_program.memory_info[handle.Uses().front().user->Flags<MemoryFlags>().index].idxen;
+		const auto& first_memory = m_program.memory_info[handle.Uses().front().user->Flags<MemoryFlags>().index];
+		plan.keyed_raw_write = legacy_store && !first_memory.formatted;
+		const auto indexed = first_memory.idxen;
 		for (const auto& use: handle.Uses()) {
 			const auto& inst = *use.user;
 			if (!IndirectBufferAccess(inst)) return false;
@@ -4743,7 +4744,8 @@ private:
 	bool TryMakeFiniteDescriptor(Inst& handle, IndirectDescriptorPlan& plan) {
 		const bool sampler = handle.GetOpcode() == ValueOpcode::GetSamplerResource;
 		const bool buffer =
-		    GpuSelectedWritesEnabled() && handle.GetOpcode() == ValueOpcode::GetBufferResource;
+		    GpuSelectedWritesEnabled() && !FiniteBufferDescriptorsEnabled() &&
+		    handle.GetOpcode() == ValueOpcode::GetBufferResource;
 		if ((!sampler && !buffer && handle.GetOpcode() != ValueOpcode::GetImageResource) ||
 		    handle.NumArgs() != (sampler || buffer ? 4u : 8u))
 			return false;
