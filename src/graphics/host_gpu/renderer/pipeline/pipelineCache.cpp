@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/pipeline/materializationMemo.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaryStore.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderStoreFailureCache.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -680,7 +681,12 @@ template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
 	static const bool skip_failed = std::getenv("KYTY_SKIP_FAILED_SHADERS") != nullptr;
-	if (!skip_failed) return GetProgramImpl(params, input_info, push_data);
+	// Off: exactly the old path, where a compile failure ends the process unless the caller
+	// installed a recovery point. On: reuse upstream's recovery point to skip the failing program
+	// and record why, so the next boot does not translate it again.
+	if (!skip_failed && !ShaderStoreNegativeCacheEnabled()) {
+		return GetProgramImpl(params, input_info, push_data);
+	}
 	std::jmp_buf  recover;
 	const int64_t work_depth = Common::ShaderCompileStatus::ThreadDepth();
 	if (setjmp(recover) != 0) {
@@ -688,7 +694,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		PipelineCacheLog("KYTY_SKIP shader=0x{:016x} stage={}", m_lookup_key.hash,
 		                 ShaderRecompiler::StageName(m_lookup_key.stage));
 		m_program_cache.erase(m_lookup_key);
-		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+		auto& program = m_program_cache.emplace(m_lookup_key, Program {}).first->second;
+		program.skip_dispatch   = true;
+		program.failure_reason  = "shader translation failed";
+		if (m_lookup_key.stage != ShaderType::Unknown) {
+			StoreFailedProgram(m_lookup_key, program.failure_reason);
+		}
 		return nullptr;
 	}
 	Common::g_dbg_recover = &recover;
@@ -753,7 +764,15 @@ const ShaderModule* PipelineCache::GetProgramImpl(const ShaderParams& params, In
 	}
 	if (entry != m_program_cache.end() && !plan_lost) {
 		auto& cached = entry->second;
-		if (cached.skip_dispatch) return nullptr;
+		if (cached.skip_dispatch) {
+			if (!cached.logged_neg_hit) {
+				cached.logged_neg_hit = true;
+				PipelineCacheLog("Shader cache: negative entry for {} 0x{:016x}: {}\n",
+				                 ShaderRecompiler::StageName(m_lookup_key.stage), m_lookup_key.hash,
+				                 NormalizeFailureReason(cached.failure_reason));
+			}
+			return nullptr;
+		}
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
 			const auto link_before = cached.call_source->revision;
@@ -803,7 +822,10 @@ const ShaderModule* PipelineCache::GetProgramImpl(const ShaderParams& params, In
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
 			                 params.hash, source.unsupported_call_pc);
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			auto& program = m_program_cache.emplace(m_lookup_key, Program {}).first->second;
+			program.skip_dispatch  = true;
+			program.failure_reason = "unsupported callable target";
+			StoreFailedProgram(m_lookup_key, program.failure_reason);
 			return nullptr;
 		}
 	}
