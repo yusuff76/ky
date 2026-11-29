@@ -13,6 +13,7 @@ jobs:
           submodules: recursive
 
       - name: Python 3.12 Ayarla
+        id: py312
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -20,19 +21,17 @@ jobs:
       - name: Ninja ve glslang Kur
         run: choco install ninja vulkan-sdk -y --no-progress
 
-      - name: Qt 6 Kur
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.1'
-          host: 'windows'
-          target: 'desktop'
-          modules: 'qtnetwork'
+      - name: Qt 6 Kur (aqtinstall)
+        shell: cmd
+        run: |
+          "${{ steps.py312.outputs.python-path }}" -m pip install -U aqtinstall
+          "${{ steps.py312.outputs.python-path }}" -m aqt install-qt windows desktop 6.8.1 win64_msvc2022_64 -O C:\Qt
 
       - name: CMake Yapilandir ve Derle
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cmake -S . -B _Build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_PREFIX_PATH="%Qt6_DIR%"
+          cmake -S . -B _Build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_PREFIX_PATH="C:/Qt/6.8.1/msvc2022_64"
           cmake --build _Build/windows --target launcher
           cmake --install _Build/windows --prefix _Build/windows/install
 
