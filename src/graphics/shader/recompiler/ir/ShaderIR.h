@@ -939,6 +939,9 @@ struct ResourcePlan {
 	mutable std::vector<SelectorKeys>       selector_keys;
 	// Results of scanning large descriptor tables, reused while the table bytes are unchanged.
 	mutable std::vector<ScanCacheEntry> scan_cache;
+	// Derived on load: nonzero for each image resource some memory instruction samples with mips,
+	// LOD, derivatives or LOD clamp (the materializer asks per indirect root and walk).
+	std::vector<uint8_t> lod_sampled_images;
 };
 
 struct Program: ResourcePlan {

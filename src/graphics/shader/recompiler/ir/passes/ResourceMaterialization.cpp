@@ -1312,6 +1312,26 @@ private:
 
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
                                         ResourceSpecialization& specialization) {
+	// Image roots sampled through a pair whose S# sets SKIP_DEGAMMA (one pass over the pairs on
+	// first use instead of one per sRGB image; the samplers do not change in this function).
+	std::vector<uint8_t> skip_degamma_roots;
+	const auto skips_degamma = [&](uint32_t base_index) {
+		if (skip_degamma_roots.empty()) {
+			skip_degamma_roots.assign(program.info.images.size() + 1u, 0u);
+			for (const auto& pair: program.info.sampled_pairs) {
+				if (pair.image < program.info.images.size() && pair.sampler < snapshot.samplers.size() &&
+				    (snapshot.samplers[pair.sampler].dwords[0] >> 31u) != 0u)
+					skip_degamma_roots[pair.image] = 1u;
+			}
+		}
+		return base_index < program.info.images.size() && skip_degamma_roots[base_index] != 0u;
+	};
+	// Image resources with mip, LOD, derivative or LOD-clamp sampling (derived per plan on load;
+	// a memory instruction of another resource never matches a root).
+	const auto lod_sampled = [&](uint32_t root_index) {
+		return root_index < program.lod_sampled_images.size() &&
+		       program.lod_sampled_images[root_index] != 0u;
+	};
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
 		const auto& descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
@@ -1390,11 +1410,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		        Prospero::TileMode::kDepth;
 		image.conversion_format = depth_bits ? format : ImageConversionFormat(format);
 		// SKIP_DEGAMMA (S# bit 31) reads sRGB texels as stored.
-		image.skip_degamma = Prospero::IsSrgbFormat(format) &&
-		    std::ranges::any_of(program.info.sampled_pairs, [&](const auto& pair) {
-			    return pair.image == base_index && pair.sampler < snapshot.samplers.size() &&
-			           (snapshot.samplers[pair.sampler].dwords[0] >> 31u) != 0u;
-		    });
+		image.skip_degamma = Prospero::IsSrgbFormat(format) && skips_degamma(base_index);
 		// The shader decodes direct 8 and 8_8 sRGB textures where the device has no sRGB view.
 		if (!storage && !base.depth_compare && !image.skip_degamma &&
 		    image.indirect_root == ImageResource::NoIndirectImage &&
@@ -1539,13 +1555,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		};
 		const bool leading_coordinates = (base.dimension == Decoder::ImageDimension::Dim2D ||
 		                                  base.dimension == Decoder::ImageDimension::Dim3D) &&
-		    leading(image_class.dimension, snapshot.images[exemplar]) &&
-		    std::ranges::none_of(program.memory_info, [&](const MemoryInfo& memory) {
-			    return memory.kind == ResourceKind::Image && memory.resource == root_index &&
-			           (memory.image_has_mip || (memory.image_sample_flags &
-			               (Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagDerivative |
-			                Decoder::ImageSampleFlagLodClamp)) != 0u);
-		    });
+		    leading(image_class.dimension, snapshot.images[exemplar]) && !lod_sampled(root_index);
 		for (uint32_t candidate = 0; candidate < specialization.images.size(); candidate++) {
 			auto& image = specialization.images[candidate];
 			if (image.indirect_root != root_index) {
@@ -1824,6 +1834,14 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 // State an extracted or loaded plan derives from its fields: one key set per selector group, which
 // extraction numbers densely in order of first use (false when they are not), and the walker.
 static bool DerivePlanState(ResourcePlan& plan) {
+	plan.lod_sampled_images.assign(plan.info.images.size(), 0u);
+	for (const auto& memory: plan.memory_info) {
+		if (memory.kind == ResourceKind::Image && memory.resource < plan.info.images.size() &&
+		    (memory.image_has_mip || (memory.image_sample_flags &
+		        (Decoder::ImageSampleFlagLod | Decoder::ImageSampleFlagDerivative |
+		         Decoder::ImageSampleFlagLodClamp)) != 0u))
+			plan.lod_sampled_images[memory.resource] = 1u;
+	}
 	for (const auto group: plan.selector_groups) {
 		if (group == plan.selector_keys.size()) plan.selector_keys.emplace_back();
 		if (group != UINT32_MAX && group >= plan.selector_keys.size()) return false;
@@ -2620,7 +2638,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       uniform_fill,
 	       // Derived on load.
 	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys,
-	       scan_cache] = plan;
+	       scan_cache, lod_sampled_images] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,
