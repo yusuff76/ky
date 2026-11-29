@@ -103,8 +103,6 @@ bool                  g_toggle_stop = false;
 // psvi_view (zero-copy reads), psvi_verify (verification outputs), psvi_engine (1 = legacy scan
 // engine), psvi_wake (1 = wake the scan thread only every 64 events), psvi_record (0 -> 1 records
 // the configured number of frames; needs record_dir in KYTY_PSVI_CONFIG).
-constexpr int64_t kPassValue = INT64_MIN; // value_on: forward the toggle's value itself
-
 struct ForwardedToggle {
 	const char* toggle;
 	const char* option;
@@ -120,10 +118,13 @@ ForwardedToggle g_forwarded[] = {
     // psvi_coh=1/2 (coherence audit: GPU-read set / all direct memory; 0 off).
     {"psvi_affinity", "affinity", 1, 0, -1}, {"psvi_coh", "coherence", 1, 0, -1},
     {"psvi_coh_all", "coherence", 2, 0, -1},
-    // psvi_cohm=N passes N as the coherence mode (3 production: dynamic-resource locks, AMPR events,
-    // descriptor pools; 4 production + audit of all other memory, registered incrementally);
+    // psvi_coh_prod=1: coherence mode 3 (production: dynamic-resource locks, AMPR events, descriptor
+    // pools); psvi_coh_audit=1: mode 4 (production + audit of all other memory, registered
+    // incrementally; listed after psvi_coh_prod so a line switching both ends in mode 4);
     // psvi_coh_e=1: synthetic class-E range (the latest timer-query result page) fetched on fault.
-    {"psvi_cohm", "coherence", kPassValue, 0, -1}, {"psvi_coh_e", "coh_e", 1, 0, -1},
+    // (Toggle values are 0/1 only: Common::RuntimeToggles::Find.)
+    {"psvi_coh_prod", "coherence", 3, 0, -1}, {"psvi_coh_audit", "coherence", 4, 0, -1},
+    {"psvi_coh_e", "coh_e", 1, 0, -1},
 };
 
 void* OpenLibrary(const char* path) {
@@ -467,10 +468,10 @@ void SuspendPoint() {
 				t.last = v;
 				// psvi_record acts on a change to 1 only; the others set their value on every change.
 				if (std::strcmp(t.option, "record") != 0 || v == 1) {
-					if (t.value_on == kPassValue && v == 4) {
+					if (std::strcmp(t.toggle, "psvi_coh_audit") == 0 && v == 1) {
 						SendRegionCensus(); // the audit classifies by mapping: send them first
 					}
-					const int64_t value = t.value_on == kPassValue ? v : (v == 1 ? t.value_on : t.value_off);
+					const int64_t value = v == 1 ? t.value_on : t.value_off;
 					g_api.set_option(g_api.ctx, reinterpret_cast<const uint8_t*>(t.option), std::strlen(t.option), value);
 				}
 			}
