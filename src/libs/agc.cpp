@@ -1551,7 +1551,11 @@ int KYTY_SYSV_ABI AgcSuspendPoint() {
 	if (Psvi::Loaded()) {
 		Psvi::SuspendPoint();
 	}
-	g_renderer->GetGpu().SuspendPoint();
+	// KYTY_PSVI_MODE=drive: PSVI's suspend-point hook does the hand-shake (it waits until PSVI
+	// completed the previous point); the GPU command thread gets nothing of the title's stream.
+	if (!Psvi::Drive()) {
+		g_renderer->GetGpu().SuspendPoint();
+	}
 
 	return OK;
 }
@@ -3590,7 +3594,9 @@ int KYTY_SYSV_ABI AgcRewindPatchSetRewindState(uint32_t* cmd, uint8_t state) {
 		if (Psvi::On()) {
 			Psvi::ReleaseRewind(cmd);
 		}
-		g_renderer->GetGpu().ReleaseRewind(cmd);
+		if (!Psvi::Drive()) {
+			g_renderer->GetGpu().ReleaseRewind(cmd);
+		}
 	}
 	return result;
 }
@@ -4251,6 +4257,10 @@ static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
 	if (Psvi::On()) {
 		Psvi::Submit(0, dcb, size_in_dwords);
 	}
+	// KYTY_PSVI_MODE=drive: PSVI walks and completes the stream; the GPU command thread is not fed.
+	if (Psvi::Drive()) {
+		return;
+	}
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
 }
 
@@ -4314,6 +4324,9 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
 	if (Psvi::On()) {
 		Psvi::Submit(queue, acb, size_in_dwords);
+	}
+	if (Psvi::Drive()) {
+		return;
 	}
 	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
 }

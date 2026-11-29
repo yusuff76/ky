@@ -239,7 +239,8 @@ public:
 	bool Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRequestSource source,
 	             uint64_t& request_id);
 	void Cancel(VideoOutConfig& cfg);
-	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
+	// buffer may be null only with the null backend (nothing is rendered or presented).
+	void Prepare(uint64_t request_id, Graphics::CommandBuffer* buffer);
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
@@ -854,13 +855,25 @@ static void NullReport() {
 		const auto flips = delta[static_cast<uint32_t>(Counter::Flips)];
 		return flips == 0 ? 0.0 : static_cast<double>(delta[static_cast<uint32_t>(c)]) / flips;
 	};
+	// Guest usleep(1000) = the title's command-chunk pool ran dry (K4 §4.1); usleep(30) = its label
+	// wait gave up spinning.
+	static uint64_t us_prev[3] {};
+	uint64_t        us[3] {};
+	LibKernel::UsleepCounts(&us[0], &us[1], &us[2]);
+	const auto flips_d = static_cast<double>(std::max<uint64_t>(delta[static_cast<uint32_t>(Counter::Flips)], 1));
 	std::printf("NULLGPU: %.1f s fps %.2f | per flip: draws %.0f dispatches %.0f pssr %.1f labels %.1f "
-	            "timestamps %.1f gds_reads %.1f interrupts %.1f occlusion_dumps %.1f dma_kb %.1f\n",
+	            "timestamps %.1f gds_reads %.1f interrupts %.1f occlusion_dumps %.1f dma_kb %.1f "
+	            "usleep1000 %.2f usleep30 %.2f usleep_other %.2f\n",
 	            secs, static_cast<double>(delta[static_cast<uint32_t>(Counter::Flips)]) / secs,
 	            per_flip(Counter::Draws), per_flip(Counter::Dispatches), per_flip(Counter::Pssr),
 	            per_flip(Counter::Labels), per_flip(Counter::Timestamps), per_flip(Counter::GdsReads),
 	            per_flip(Counter::Interrupts), per_flip(Counter::OcclusionDumps),
-	            per_flip(Counter::DmaBytes) / 1024.0);
+	            per_flip(Counter::DmaBytes) / 1024.0, static_cast<double>(us[0] - us_prev[0]) / flips_d,
+	            static_cast<double>(us[1] - us_prev[1]) / flips_d,
+	            static_cast<double>(us[2] - us_prev[2]) / flips_d);
+	for (int i = 0; i < 3; i++) {
+		us_prev[i] = us[i];
+	}
 	std::fflush(stdout);
 }
 
@@ -1060,7 +1073,7 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 	cfg.flip_status.gcQueueNum     = 0;
 }
 
-void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
+void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer* buffer) {
 	// The draws recorded before this flip are the ones its frame is made of. Their skip counts are
 	// handed to PerfSummary's existing reporter, using its own flip counter for the frame number.
 	Common::PerfSummary::NoteFrameHolesFrame(Common::PerfSummary::Frames());
@@ -1124,10 +1137,12 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	if (Common::NullBackend::Enabled()) {
 		// Nothing was rendered: no frame is made or presented.
 	} else if (special) {
+		EXIT_IF(buffer == nullptr);
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
-		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
+		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, buffer);
 	} else {
-		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+		EXIT_IF(buffer == nullptr);
+		frame = &m_presenter.PrepareFrame(*buffer, source_info, video_out_format, headset);
 		if (headset) {
 			g_headset_mirror = true;
 		}
@@ -1755,7 +1770,7 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
 		return result;
 	}
 	Capture::NoteFlip();
-	m_impl->GetFlipQueue().Prepare(request_id, buffer);
+	m_impl->GetFlipQueue().Prepare(request_id, &buffer);
 
 	return OK;
 }
@@ -1773,6 +1788,29 @@ bool VideoOutBufferImage(int handle, int index, Graphics::ImageInfo* info) {
 	return true;
 }
 
+// KYTY_PSVI_MODE=drive: the flip packet was completed by PSVI (null rendering, no command buffer):
+// the same guest-visible bookkeeping as CommandProcessor::Flip under KYTY_NULL_GPU (reserve, prepare
+// without a frame, complete; the present thread shows it at once).
+void VideoOutDriver::FlipFromPsvi(int handle, int index, int flip_mode, int64_t flip_arg) {
+	EXIT_IF(!Common::NullBackend::Enabled());
+	uint64_t request_id = 0;
+	for (;;) {
+		const int result = ReserveFlipRequest(*m_impl, handle, index, flip_mode, flip_arg,
+		                                      FlipRequestSource::GpuEop, request_id);
+		if (result == OK) {
+			break;
+		}
+		if (result != VIDEO_OUT_ERROR_FLIP_QUEUE_FULL) {
+			EXIT("PSVI flip submission failed, result=%d handle=%d index=%d mode=%d arg=%" PRId64 "\n",
+			     result, handle, index, flip_mode, flip_arg);
+		}
+		WaitForSubmitSlot(handle);
+	}
+	Capture::NoteFlip();
+	m_impl->GetFlipQueue().Prepare(request_id, nullptr);
+	m_impl->GetFlipQueue().Complete(request_id);
+}
+
 bool VideoOutCurrentImage(int handle, Graphics::ImageInfo* info) {
 	auto* cfg = DriverState().Get(handle);
 	if (cfg == nullptr || info == nullptr) return false;
@@ -1788,7 +1826,7 @@ bool VideoOutCurrentImage(int handle, Graphics::ImageInfo* info) {
 }
 
 void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer) {
-	m_impl->GetFlipQueue().Prepare(request_id, buffer);
+	m_impl->GetFlipQueue().Prepare(request_id, &buffer);
 }
 
 void VideoOutDriver::CompleteFlip(uint64_t request_id) {

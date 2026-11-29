@@ -243,6 +243,8 @@ public:
 
 	void                 Create();
 	void                 Recreate(bool surface_lost = false);
+	// Destroys the swapchain (KYTY_PSVI_WINDOW: handed to PSVI's presenter).
+	void                 Release() { Destroy(); }
 	[[nodiscard]] bool   NeedsResize() const;
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
@@ -335,6 +337,8 @@ struct Presenter::Impl {
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
 	Common::Mutex         present_mutex;
+	// KYTY_PSVI_WINDOW: the swapchain was handed to PSVI's presenter; nothing is presented here.
+	bool released = false;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
 };
@@ -990,8 +994,17 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	return *frame;
 }
 
+void Presenter::ReleaseSwapchain() {
+	Common::LockGuard lock(m_impl->present_mutex);
+	m_impl->released = true;
+	m_impl->swapchain.Release();
+}
+
 bool Presenter::PresentLastFrame() {
 	Common::LockGuard lock(m_impl->present_mutex);
+	if (m_impl->released) {
+		return false;
+	}
 	if (m_impl->layers[0].frame == nullptr && m_impl->layers[1].frame == nullptr) {
 		return false;
 	}
@@ -1027,6 +1040,9 @@ void Presenter::Present(std::span<const Layer> layers) {
 			m_impl->frames.Release(previous.frame);
 		}
 		previous = layer;
+	}
+	if (m_impl->released) {
+		return;
 	}
 	m_impl->Present();
 }

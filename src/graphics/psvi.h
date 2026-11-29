@@ -10,7 +10,10 @@
 // the command processor, suspend points and shader registrations. Only for GTA VI (PPSA38500)
 // 01.002.001, like the title patches. KYTY_PSVI_CONFIG=<json> is passed to psvi_ffi_create.
 //
-// This first step runs PSVI as an OBSERVER: KytyPS5's own path still does everything (labels,
+// KYTY_PSVI_MODE=observe (default) | drive. In drive mode PSVI replaces the emulator's command
+// processor for the title (see Drive() below); psvi_off / psvi_stop are ignored then.
+//
+// The default runs PSVI as an OBSERVER: KytyPS5's own path still does everything (labels,
 // flips, rendering or KYTY_NULL_GPU), so PSVI cannot stall the game. The hooks only enqueue an
 // event: PSVI never reads guest memory on a game thread and takes no lock there; its scan thread
 // reads guest memory through zero-copy views of the backing alias (TryGetBackingView) and
@@ -29,6 +32,7 @@ namespace Libs::Graphics::Psvi {
 namespace Detail {
 inline std::atomic<bool> g_loaded {false}; // the library is loaded and its context exists
 inline std::atomic<bool> g_on {false};     // loaded, not switched off, not shut down
+inline std::atomic<bool> g_drive {false};  // KYTY_PSVI_MODE=drive and the library accepted it
 } // namespace Detail
 
 // Once, before the guest runs (Graphics::Initialize).
@@ -40,6 +44,15 @@ void Initialize();
 [[nodiscard]] inline bool Loaded() noexcept {
 	return Detail::g_loaded.load(std::memory_order_relaxed);
 }
+// KYTY_PSVI_MODE=drive: PSVI is the title's GPU (null rendering). The GPU command thread gets none
+// of the title's submissions, rewind releases or suspend points; PSVI writes the labels, does the
+// command-stream memory writes, timer queries and occlusion dumps, completes flips (through
+// VideoOutDriver::FlipFromPsvi) and waits for safe-for-rendering. Implies KYTY_NULL_GPU
+// (common/nullBackend.h): nothing is rendered or presented by the emulator. Set before the guest
+// runs and never changes.
+[[nodiscard]] inline bool Drive() noexcept {
+	return Detail::g_drive.load(std::memory_order_relaxed);
+}
 
 // Call only when On() (SuspendPoint: when Loaded(), it also reads the toggles).
 void Submit(uint32_t queue, const uint32_t* commands, uint32_t dwords);
@@ -47,6 +60,9 @@ void ReleaseRewind(const uint32_t* rewind);
 void Flip();
 void SuspendPoint();
 void ShaderRegistered(uint64_t code_address, uint32_t shader_type, uint32_t code_bytes);
+// Drive mode: guest memory events for PSVI's coherence registry (1 unmapped, 2 streamed data
+// landed (AMPR read), 3 AMM map/unmap of streamed pages). Call only when Drive().
+void MemEvent(uint32_t kind, uint64_t addr, uint64_t len);
 
 } // namespace Libs::Graphics::Psvi
 

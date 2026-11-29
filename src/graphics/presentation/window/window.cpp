@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -905,6 +906,40 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
 	auto& presenter = *window->presenter;
 	g_window        = std::move(window);
 	return presenter;
+}
+
+bool WindowReleaseForExternalPresenter(uint32_t* kind, void** display, uint64_t* window) {
+	if (g_window == nullptr || g_window->window == nullptr) {
+		return false;
+	}
+	const SDL_PropertiesID props = SDL_GetWindowProperties(g_window->window);
+	*kind                        = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	*display = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr);
+	*window  = reinterpret_cast<uint64_t>(
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+	*kind = *window != 0 ? 3u : 0u;
+#else
+	if (void* x = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+	    x != nullptr) {
+		*display = x;
+		*window  = static_cast<uint64_t>(
+            SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
+		*kind = *window != 0 ? 1u : 0u;
+	} else if (void* wl = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
+	                                             nullptr);
+	           wl != nullptr) {
+		*display = wl;
+		*window  = reinterpret_cast<uint64_t>(
+            SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
+		*kind = *window != 0 ? 2u : 0u;
+	}
+#endif
+	if (*kind == 0) {
+		return false;
+	}
+	g_window->presenter->ReleaseSwapchain();
+	return true;
 }
 
 void WindowRun() {

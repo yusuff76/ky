@@ -11,6 +11,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/psvi.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -2179,6 +2180,9 @@ static int UnmapMemory(uint64_t vaddr, size_t len) {
 
 int KYTY_SYSV_ABI KernelMunmap(uint64_t vaddr, size_t len) {
 	PRINT_NAME();
+	if (Libs::Graphics::Psvi::Drive()) {
+		Libs::Graphics::Psvi::MemEvent(1, vaddr, len);
+	}
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 	return UnmapMemory(vaddr, len);
 }

@@ -39,6 +39,8 @@ public:
 	void CompleteFlip(uint64_t request_id);
 	void WaitForSubmitSlot(int handle);
 	void WaitFlipDone(const uint64_t* label);
+	// KYTY_PSVI_MODE=drive: a flip packet PSVI completed (null rendering).
+	void FlipFromPsvi(int handle, int index, int flip_mode, int64_t flip_arg);
 
 	[[nodiscard]] Impl& State() noexcept;
 

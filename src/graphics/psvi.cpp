@@ -1,8 +1,15 @@
 #include "graphics/psvi.h"
 
 #include "common/common.h"
+#include "common/nullBackend.h"
 #include "common/runtimeToggles.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window.h"
 #include "kernel/memory.h"
+#include "kernel/pthread.h"
+#include "libs/agc.h"
 #include "loader/systemContent.h"
 
 #include <cstdio>
@@ -21,11 +28,13 @@ namespace Libs::Graphics::Psvi {
 
 namespace {
 
-// Mirrors crates/psvi-ffi/include/psvi_ffi.h (interface version 2): psvi_ffi_create takes the PSVI
+// Mirrors crates/psvi-ffi/include/psvi_ffi.h (interface version 3): psvi_ffi_create takes the PSVI
 // backend's host table (PsviHostVTable, table version 2), the same one the replay server hands the
-// backend, so the live and the replay path read guest memory through the same adapter. Versions and
-// the struct size are checked on both sides.
-constexpr uint32_t AbiVersion     = 2;
+// backend, so the live and the replay path read guest memory through the same adapter, and in drive
+// mode the drive table (PsviDriveVTable, version 1) through which PSVI performs what the guest
+// observes of its GPU. Versions and the struct sizes are checked on both sides.
+constexpr uint32_t AbiVersion     = 3;
+constexpr uint32_t DriveTableVersion = 1;
 constexpr uint32_t HostTableAbi   = 2;
 constexpr int32_t  MemOk          = 0;
 constexpr int32_t  MemUnmapped    = 1;
@@ -47,9 +56,24 @@ struct Host {
 };
 static_assert(sizeof(Host) == 40);
 
+// PsviDriveVTable: called on PSVI's scan thread only.
+struct DriveTable {
+	uint32_t size;
+	uint32_t version;
+	const void* ctx;
+	int32_t (*write_label)(const void*, uint64_t, uint64_t, uint32_t);
+	void (*wake)(const void*, uint64_t);
+	int32_t (*write)(const void*, uint64_t, const uint8_t*, size_t);
+	uint64_t (*gpu_clock)(const void*);
+	void (*interrupt)(const void*, uint32_t, uint32_t);
+	void (*flip)(const void*, uint32_t, uint32_t, int32_t, uint32_t, uint64_t);
+	int32_t (*wait_flip_done)(const void*, int32_t, uint64_t);
+};
+static_assert(sizeof(DriveTable) == 72);
+
 struct Api {
 	uint32_t (*abi_version)()                                           = nullptr;
-	void* (*create)(const Host*, const uint8_t*, size_t)                = nullptr;
+	void* (*create)(const Host*, const DriveTable*, const uint8_t*, size_t) = nullptr;
 	void (*submit)(const void*, uint32_t, uint64_t, uint32_t)           = nullptr;
 	void (*release)(const void*, uint64_t, uint32_t)                    = nullptr;
 	void (*flip)(const void*, uint64_t)                                 = nullptr;
@@ -58,6 +82,9 @@ struct Api {
 	void (*set_enabled)(const void*, int32_t)                           = nullptr;
 	int32_t (*set_option)(const void*, const uint8_t*, size_t, int64_t)  = nullptr;
 	void (*shutdown)(const void*)                                       = nullptr;
+	int32_t (*attach_window)(const void*, const void*)                  = nullptr; // v3, drive mode
+	void (*host_counter)(const void*, uint32_t, uint64_t)               = nullptr; // v3, drive mode
+	void (*mem_event)(const void*, uint32_t, uint64_t, uint64_t)        = nullptr; // v3, drive mode
 	void* ctx                                                           = nullptr;
 };
 
@@ -81,6 +108,10 @@ ForwardedToggle g_forwarded[] = {
     {"psvi_view", "view", 1, 0, -1},       {"psvi_verify", "verify", 1, 0, -1},
     {"psvi_engine", "engine", 1, 0, -1},   {"psvi_wake", "wake_min", 64, 1, -1},
     {"psvi_record", "record", 1, 0, -1},
+    // Drive mode: psvi_affinity (pin PSVI's scan thread to the least game-loaded physical core),
+    // psvi_coh=1/2 (coherence audit: GPU-read set / all direct memory; 0 off).
+    {"psvi_affinity", "affinity", 1, 0, -1}, {"psvi_coh", "coherence", 1, 0, -1},
+    {"psvi_coh_all", "coherence", 2, 0, -1},
 };
 
 void* OpenLibrary(const char* path) {
@@ -142,6 +173,61 @@ int32_t ViewGuest(const void* /*ctx*/, uint64_t /*seq*/, uint64_t addr, size_t l
 	return p != nullptr ? MemOk : MemNotContiguous;
 }
 
+// ---- drive mode callbacks (PSVI's scan thread). Guest addresses are host addresses; the null
+// backend protects no guest page, so plain stores are what the command processor does under
+// KYTY_NULL_GPU (graphicsRun.cpp ReleaseMem / WriteData / NullDmaData). ----
+
+bool GuestRangeOk(uint64_t addr, size_t len) {
+	return addr >= 0x10000 && len <= (1u << 28) && addr + len > addr;
+}
+
+int32_t DriveWriteLabel(const void* /*ctx*/, uint64_t addr, uint64_t value, uint32_t bytes) {
+	if ((bytes != 4 && bytes != 8) || !GuestRangeOk(addr, bytes)) {
+		return 1;
+	}
+	std::memcpy(reinterpret_cast<void*>(addr), &value, bytes);
+	return 0;
+}
+
+int32_t DriveWrite(const void* /*ctx*/, uint64_t addr, const uint8_t* data, size_t len) {
+	if (!GuestRangeOk(addr, len)) {
+		return 1;
+	}
+	std::memmove(reinterpret_cast<void*>(addr), data, len);
+	return 0;
+}
+
+uint64_t DriveClock(const void* /*ctx*/) {
+	return Sync::ReadReferenceClock();
+}
+
+void DriveInterrupt(const void* /*ctx*/, uint32_t queue, uint32_t context_id) {
+	if (auto* r = AgcRenderer(); r != nullptr) {
+		r->TriggerInterrupt(static_cast<int>(queue), context_id);
+		Common::NullBackend::Add(Common::NullBackend::Counter::Interrupts);
+	}
+}
+
+void DriveFlip(const void* /*ctx*/, uint32_t /*queue*/, uint32_t handle, int32_t index, uint32_t mode,
+               uint64_t arg) {
+	if (auto* r = AgcRenderer(); r != nullptr) {
+		r->GetVideoOut().FlipFromPsvi(static_cast<int>(handle), index, static_cast<int>(mode),
+		                              static_cast<int64_t>(arg));
+		Common::NullBackend::Add(Common::NullBackend::Counter::Flips);
+	}
+}
+
+int32_t DriveWaitFlipDone(const void* /*ctx*/, int32_t /*index*/, uint64_t label) {
+	// Like CommandProcessor::WaitFlipDone: blocks until no pending flip names the buffer. A wait
+	// without a label (blank/black buffer) has nothing to wait for.
+	if (label != 0) {
+		if (auto* r = AgcRenderer(); r != nullptr) {
+			r->GetVideoOut().WaitFlipDone(reinterpret_cast<const uint64_t*>(label));
+		}
+	}
+	return 1;
+}
+
 void Log(const void* /*ctx*/, const uint8_t* msg, size_t len) {
 	std::printf("%.*s\n", static_cast<int>(len), reinterpret_cast<const char*>(msg));
 	std::fflush(stdout);
@@ -172,6 +258,11 @@ void Initialize() {
 		std::printf("PSVI: KYTY_PSVI ignored: only GTA VI 01.002.001 is supported\n");
 		return;
 	}
+	if (const char* m = std::getenv("KYTY_PSVI_MODE");
+	    m != nullptr && std::strcmp(m, "drive") == 0 && !Common::NullBackend::Enabled()) {
+		std::printf("PSVI: drive mode needs the null backend\n");
+		std::exit(1);
+	}
 	void* library = OpenLibrary(path);
 	if (library == nullptr) {
 		std::printf("PSVI: cannot load %s: %s\n", path, LoadError().c_str());
@@ -188,22 +279,76 @@ void Initialize() {
 	          Bind(library, "psvi_ffi_set_enabled", api.set_enabled) &&
 	          Bind(library, "psvi_ffi_set_option", api.set_option) &&
 	          Bind(library, "psvi_ffi_shutdown", api.shutdown);
+	ok = ok && Bind(library, "psvi_ffi_attach_window", api.attach_window) &&
+	     Bind(library, "psvi_ffi_host_counter", api.host_counter) &&
+	     Bind(library, "psvi_ffi_mem_event", api.mem_event);
 	if (!ok || api.abi_version() != AbiVersion) {
 		std::printf("PSVI: %s: missing symbols or ABI version %u (want %u)\n", path,
 		            ok ? api.abi_version() : 0u, AbiVersion);
 		return;
 	}
-	// The host description must outlive the context: static storage, never freed.
-	static const Host host {sizeof(Host), HostTableAbi, nullptr, &ReadGuest, &ViewGuest, &Log};
-	const char*       config = std::getenv("KYTY_PSVI_CONFIG");
-	api.ctx = api.create(&host, reinterpret_cast<const uint8_t*>(config),
-	                     config != nullptr ? std::strlen(config) : 0);
+	// The host descriptions must outlive the context: static storage, never freed.
+	static const Host       host {sizeof(Host), HostTableAbi, nullptr, &ReadGuest, &ViewGuest, &Log};
+	static const DriveTable drive {sizeof(DriveTable), DriveTableVersion, nullptr, &DriveWriteLabel,
+	                               nullptr, &DriveWrite, &DriveClock, &DriveInterrupt, &DriveFlip,
+	                               &DriveWaitFlipDone};
+	const char* mode_env = std::getenv("KYTY_PSVI_MODE");
+	const bool  drive_mode = mode_env != nullptr && std::strcmp(mode_env, "drive") == 0;
+	if (mode_env != nullptr && !drive_mode && std::strcmp(mode_env, "observe") != 0) {
+		std::printf("PSVI: unknown KYTY_PSVI_MODE=%s (observe|drive)\n", mode_env);
+		std::exit(1);
+	}
+	// Drive mode: "mode":"drive" goes first into the JSON config (KYTY_PSVI_CONFIG may add fields).
+	const char* user   = std::getenv("KYTY_PSVI_CONFIG");
+	std::string config = user != nullptr ? user : "";
+	if (drive_mode) {
+		const auto brace = config.find('{');
+		if (brace == std::string::npos) {
+			config = R"({"mode":"drive"})";
+		} else {
+			const auto rest = config.find_first_not_of(" \t\r\n", brace + 1);
+			const bool empty = rest == std::string::npos || config[rest] == '}';
+			config.insert(brace + 1, empty ? R"("mode":"drive")" : R"("mode":"drive",)");
+		}
+	}
+	api.ctx = api.create(&host, drive_mode ? &drive : nullptr,
+	                     reinterpret_cast<const uint8_t*>(config.data()), config.size());
 	if (api.ctx == nullptr) {
-		std::printf("PSVI: psvi_ffi_create failed (config: %s)\n", config != nullptr ? config : "-");
+		std::printf("PSVI: psvi_ffi_create failed (config: %s)\n", config.c_str());
+		// Drive mode without PSVI would leave the title without a GPU.
+		if (drive_mode) {
+			std::exit(1);
+		}
 		return;
 	}
 	g_api = api; // published before the flags; the guest has not started yet
-	std::printf("PSVI: observer loaded from %s\n", path);
+	std::printf("PSVI: %s loaded from %s\n", drive_mode ? "DRIVE mode (PSVI completes the title's GPU work)" : "observer", path);
+	Detail::g_drive.store(drive_mode, std::memory_order_release);
+	// KYTY_PSVI_WINDOW=1 (drive mode): PSVI presents into this window with its own Vulkan device;
+	// the emulator's swapchain is released first (one swapchain per native window).
+	// KYTY_PSVI_WINDOW_VALIDATION=1: validation layer on PSVI's instance; KYTY_PSVI_WINDOW_LAVAPIPE=1.
+	if (const char* w = std::getenv("KYTY_PSVI_WINDOW"); drive_mode && w != nullptr && std::strcmp(w, "1") == 0) {
+		struct Win {
+			uint32_t size;
+			uint32_t kind;
+			void*    display;
+			uint64_t window;
+			uint32_t flags;
+			uint32_t reserved;
+		} win {sizeof(Win), 0, nullptr, 0, 0, 0};
+		static_assert(sizeof(Win) == 32);
+		const auto env1 = [](const char* n) {
+			const char* v = std::getenv(n);
+			return v != nullptr && std::strcmp(v, "1") == 0;
+		};
+		win.flags = (env1("KYTY_PSVI_WINDOW_VALIDATION") ? 1u : 0u) | (env1("KYTY_PSVI_WINDOW_LAVAPIPE") ? 2u : 0u);
+		if (WindowReleaseForExternalPresenter(&win.kind, &win.display, &win.window)) {
+			const int32_t r = api.attach_window(api.ctx, &win);
+			std::printf("PSVI: window kind %u attached to PSVI's presenter: %d\n", win.kind, r);
+		} else {
+			std::printf("PSVI: KYTY_PSVI_WINDOW: no native window handle\n");
+		}
+	}
 	Detail::g_loaded.store(true, std::memory_order_release);
 	Detail::g_on.store(true, std::memory_order_release);
 	// The library stays loaded until the process ends (its scan thread may still run).
@@ -226,7 +371,8 @@ void Flip() {
 void SuspendPoint() {
 	// The guest's frame boundary: one thread, once per frame, so the toggles are read here.
 	if (Common::RuntimeToggles::Enabled() && !g_toggle_stop) {
-		if (Common::RuntimeToggles::Find("psvi_stop") == 1) {
+		// Drive mode: PSVI is the GPU; psvi_stop / psvi_off would stop the title.
+		if (!Drive() && Common::RuntimeToggles::Find("psvi_stop") == 1) {
 			g_toggle_stop = true;
 			Detail::g_on.store(false, std::memory_order_relaxed);
 			std::printf("PSVI: psvi_stop: shutting the observer down\n");
@@ -234,7 +380,7 @@ void SuspendPoint() {
 			std::thread([] { g_api.shutdown(g_api.ctx); }).detach();
 			return;
 		}
-		const int off = Common::RuntimeToggles::Find("psvi_off") == 1 ? 1 : 0;
+		const int off = !Drive() && Common::RuntimeToggles::Find("psvi_off") == 1 ? 1 : 0;
 		if (off != g_toggle_off) {
 			g_toggle_off = off;
 			g_api.set_enabled(g_api.ctx, off == 0 ? 1 : 0);
@@ -252,9 +398,20 @@ void SuspendPoint() {
 			}
 		}
 	}
+	if (Drive()) {
+		uint64_t us1000 = 0;
+		uint64_t us30   = 0;
+		uint64_t other  = 0;
+		LibKernel::UsleepCounts(&us1000, &us30, &other);
+		g_api.host_counter(g_api.ctx, 0, us1000);
+	}
 	if (On()) {
 		g_api.suspend_point(g_api.ctx);
 	}
+}
+
+void MemEvent(uint32_t kind, uint64_t addr, uint64_t len) {
+	g_api.mem_event(g_api.ctx, kind, addr, len);
 }
 
 void ShaderRegistered(uint64_t code_address, uint32_t shader_type, uint32_t code_bytes) {

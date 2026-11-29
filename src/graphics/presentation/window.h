@@ -9,6 +9,11 @@ namespace Libs::Graphics {
 class Presenter;
 
 [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
+// The window's native handles for a second Vulkan instance (PSVI's presenter): kind 1 = Xlib
+// (display = Display*, window = Window), 2 = Wayland (wl_display*, wl_surface*), 3 = Win32
+// (HINSTANCE, HWND). Releases the emulator's own swapchain first (one swapchain per window).
+// Returns false when no window exists or the video driver is none of these.
+bool WindowReleaseForExternalPresenter(uint32_t* kind, void** display, uint64_t* window);
 void                     WindowRun();
 void                     WindowShutdown();
 

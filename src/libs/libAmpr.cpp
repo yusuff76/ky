@@ -1,3 +1,4 @@
+#include "graphics/psvi.h"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/file.h"
@@ -1219,6 +1220,10 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 			     command.file_id, static_cast<uint32_t>(result), Common::PathToString(host_path).c_str());
 			return result;
 		}
+		// KYTY_PSVI_MODE=drive: streamed data landed (exact change signal for the coherence registry).
+		if (Libs::Graphics::Psvi::Drive()) {
+			Libs::Graphics::Psvi::MemEvent(2, command.destination, bytes_read);
+		}
 	} else if (const auto* payload =
 	               std::get_if<CommandBufferState::KernelEventCommand>(&entry.data)) {
 		const auto& command = *payload;
@@ -1243,6 +1248,9 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	} else if (const auto* payload = std::get_if<CommandBufferState::AmmMapCommand>(&entry.data)) {
 		const auto& command = *payload;
 		int         result  = OK;
+		if (Libs::Graphics::Psvi::Drive()) {
+			Libs::Graphics::Psvi::MemEvent(3, command.va, command.size);
+		}
 		if (command.kind == AmmCommandKind::Unmap) {
 			Common::PerfSummary::Add(Common::PerfSummary::Counter::AmmUnmaps);
 			result = LibKernel::Memory::UnmapAmmMemory(command.va, command.size);

@@ -133,6 +133,9 @@ int PthreadGetPriorityForKernel(Pthread thread);
 int PthreadGetCurrentPriorityForKernel();
 
 int KYTY_SYSV_ABI          KernelUsleep(KernelUseconds microseconds);
+// Guest usleep calls by duration since start: 1000 us (the title's command-chunk pool ran dry,
+// K1 §4 / K4 §4.1), 30 us (its label wait), anything else. Relaxed counters, for diagnostics.
+void UsleepCounts(uint64_t* us1000, uint64_t* us30, uint64_t* other) noexcept;
 unsigned int KYTY_SYSV_ABI KernelSleep(unsigned int seconds);
 int KYTY_SYSV_ABI          KernelNanosleep(const KernelTimespec* rqtp, KernelTimespec* rmtp);
 

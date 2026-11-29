@@ -3912,7 +3912,17 @@ void KYTY_SYSV_ABI KernelSetThreadDtors(thread_dtors_func_t dtors) {
 	// g_thread_dtors = dtors;
 }
 
+static std::atomic<uint64_t> g_usleep_counts[3] {};
+
+void UsleepCounts(uint64_t* us1000, uint64_t* us30, uint64_t* other) noexcept {
+	*us1000 = g_usleep_counts[0].load(std::memory_order_relaxed);
+	*us30   = g_usleep_counts[1].load(std::memory_order_relaxed);
+	*other  = g_usleep_counts[2].load(std::memory_order_relaxed);
+}
+
 int KYTY_SYSV_ABI KernelUsleep(KernelUseconds microseconds) {
+	g_usleep_counts[microseconds == 1000 ? 0 : microseconds == 30 ? 1 : 2].fetch_add(
+	    1, std::memory_order_relaxed);
 	SleepNanoInSlices(uint64_t {microseconds} * 1000u);
 	return OK;
 }

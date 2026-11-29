@@ -22,10 +22,14 @@
 // every command buffer and only skips their execution.
 namespace Common::NullBackend {
 
+// KYTY_PSVI_MODE=drive implies the null backend: PSVI completes the title's command stream and the
+// emulator renders and presents nothing of its own (graphics/psvi.h).
 [[nodiscard]] inline bool Enabled() noexcept {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_NULL_GPU");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		const char* psvi  = std::getenv("KYTY_PSVI_MODE");
+		return (value != nullptr && std::strcmp(value, "1") == 0) ||
+		       (psvi != nullptr && std::strcmp(psvi, "drive") == 0);
 	}();
 	return on;
 }

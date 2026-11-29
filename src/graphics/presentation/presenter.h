@@ -38,6 +38,9 @@ public:
 	void                         Present(std::span<const Layer> layers);
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
+	// KYTY_PSVI_WINDOW (drive mode): destroys this presenter's swapchain so another Vulkan
+	// instance in the process (PSVI) can create one on the same window; later presents are no-ops.
+	void ReleaseSwapchain();
 
 private:
 	struct Impl;
