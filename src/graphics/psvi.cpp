@@ -20,6 +20,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
@@ -110,6 +111,16 @@ struct ShaderRecord {
 };
 static_assert(sizeof(ShaderRecord) == 48);
 
+// PsviPhysRange (interface v5): one guest mapping of direct memory (memory identity of aliases).
+struct PhysRange {
+	uint64_t va;
+	uint64_t len;
+	uint64_t phys;
+	uint32_t prot;
+	uint32_t memory_type;
+};
+static_assert(sizeof(PhysRange) == 32);
+
 struct Api {
 	uint32_t (*abi_version)()                                           = nullptr;
 	void* (*create)(const Host*, const DriveTable*, const uint8_t*, size_t) = nullptr;
@@ -129,6 +140,7 @@ struct Api {
 	int32_t (*fault)(const void*, uint64_t, int32_t)                     = nullptr; // v4, signal context
 	int32_t (*fatal)(const void*, uint8_t*, size_t, size_t*)             = nullptr; // v4
 	void (*shader_record)(const void*, const ShaderRecord*)              = nullptr; // v5
+	int32_t (*phys_census)(const void*, const struct PhysRange*, size_t) = nullptr; // v5
 	uint32_t abi                                                        = 0;
 	void* ctx                                                           = nullptr;
 };
@@ -350,6 +362,28 @@ void SendRegionCensus() {
 	std::printf("PSVI: region census: %u guest ranges sent\n", count);
 }
 
+// v5: every guest mapping of direct memory with its direct-memory offset (PSVI's memory identity
+// for memory mapped at several guest addresses). Suspend-point thread, drive mode, a few times per run.
+void SendPhysCensus() {
+	if (g_api.phys_census == nullptr) {
+		return;
+	}
+	std::vector<PhysRange> v;
+	uint64_t addr = 0;
+	LibKernel::Memory::VirtualQueryInfo info {};
+	while (v.size() < 200000 &&
+	       LibKernel::Memory::KernelVirtualQuery(reinterpret_cast<const void*>(addr), 1, &info, sizeof(info)) == 0 &&
+	       info.end > addr) {
+		if (info.is_direct && info.end > info.start) {
+			v.push_back(PhysRange {info.start, info.end - info.start, info.offset, static_cast<uint32_t>(info.protection),
+			                       static_cast<uint32_t>(info.memory_type)});
+		}
+		addr = info.end;
+	}
+	const int32_t r = g_api.phys_census(g_api.ctx, v.data(), v.size());
+	std::printf("PSVI: direct-memory census: %zu mappings sent: %d\n", v.size(), r);
+}
+
 // v4: the DYN_LOCKS title patch's ring (titlePatches.h), once it exists.
 bool g_ring_sent = false;
 void SendLockRing() {
@@ -407,7 +441,8 @@ void Initialize() {
 		            AbiVersionMin, AbiVersion);
 		return;
 	}
-	if (api.abi >= 5 && !Bind(library, "psvi_ffi_shader_record", api.shader_record)) {
+	if (api.abi >= 5 && (!Bind(library, "psvi_ffi_shader_record", api.shader_record) ||
+	                     !Bind(library, "psvi_ffi_phys_census", api.phys_census))) {
 		std::printf("PSVI: %s: ABI %u without psvi_ffi_shader_record\n", path, api.abi);
 		return;
 	}
@@ -549,6 +584,12 @@ void SuspendPoint() {
 	}
 	if (Drive()) {
 		SendLockRing();
+		// The pools are mapped once early; resend now and then for later mapping changes.
+		static uint64_t census_frame = 0;
+		census_frame++;
+		if (census_frame == 1 || census_frame == 30 || census_frame % 600 == 0) {
+			SendPhysCensus();
+		}
 		uint64_t us1000 = 0;
 		uint64_t us30   = 0;
 		uint64_t other  = 0;
