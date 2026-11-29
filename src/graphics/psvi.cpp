@@ -3,6 +3,7 @@
 #include "common/common.h"
 #include "common/nullBackend.h"
 #include "common/runtimeToggles.h"
+#include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/presentation/videoOut.h"
@@ -30,13 +31,17 @@ namespace Libs::Graphics::Psvi {
 
 namespace {
 
-// Mirrors crates/psvi-ffi/include/psvi_ffi.h (interface version 3): psvi_ffi_create takes the PSVI
+// Mirrors crates/psvi-ffi/include/psvi_ffi.h (interface version 5; a version-4 library still loads):
+// psvi_ffi_create takes the PSVI
 // backend's host table (PsviHostVTable, table version 2), the same one the replay server hands the
 // backend, so the live and the replay path read guest memory through the same adapter, and in drive
 // mode the drive table (PsviDriveVTable, version 1) through which PSVI performs what the guest
 // observes of its GPU. Versions and the struct sizes are checked on both sides.
-constexpr uint32_t AbiVersion     = 4;
-constexpr uint32_t DriveTableVersion = 1;
+// v5 (additive): psvi_ffi_shader_record (full shader registration record) and drive table version 2
+// (flip_buffer: the display buffer behind a flip). A v4 library gets the version-1 drive table.
+constexpr uint32_t AbiVersion        = 5;
+constexpr uint32_t AbiVersionMin     = 4;
+constexpr uint32_t DriveTableVersion = 2;
 constexpr uint32_t HostTableAbi   = 2;
 constexpr int32_t  MemOk          = 0;
 constexpr int32_t  MemUnmapped    = 1;
@@ -70,8 +75,40 @@ struct DriveTable {
 	void (*interrupt)(const void*, uint32_t, uint32_t);
 	void (*flip)(const void*, uint32_t, uint32_t, int32_t, uint32_t, uint64_t);
 	int32_t (*wait_flip_done)(const void*, int32_t, uint64_t);
+	// Version 2 (interface v5): the display buffer of (handle, index). Returns 1 when filled.
+	int32_t (*flip_buffer)(const void*, uint32_t, int32_t, struct FlipBuffer*);
 };
-static_assert(sizeof(DriveTable) == 72);
+static_assert(sizeof(DriveTable) == 80);
+constexpr uint32_t DriveTableV1Size = 72;
+
+// PsviFlipBuffer (interface v5): what the video-out registration says about a display buffer.
+struct FlipBuffer {
+	uint32_t size;
+	uint32_t vk_format;         // VkFormat of the buffer as the presenter reads it
+	uint64_t address;           // guest address of the pixels
+	uint64_t metadata_address;  // DCC metadata (0: uncompressed)
+	uint32_t width;
+	uint32_t height;
+	uint32_t guest_format;      // Prospero buffer format
+	uint32_t bytes_per_element;
+	uint32_t flags;             // bit 0: DCC-compressed
+	uint32_t reserved;
+};
+static_assert(sizeof(FlipBuffer) == 48);
+
+// PsviShaderRecord (interface v5): a shader registration as sceAgcCreateShader saw it.
+struct ShaderRecord {
+	uint32_t size;
+	uint32_t shader_type;
+	uint64_t code_address;
+	uint64_t user_data;        // guest pointer to the ShaderUserData header (0: none)
+	uint64_t input_semantics;  // guest pointer (0: none)
+	uint32_t num_input_semantics;
+	uint32_t code_size_bytes;
+	uint32_t scratch_size_dwords;
+	uint32_t reserved;
+};
+static_assert(sizeof(ShaderRecord) == 48);
 
 struct Api {
 	uint32_t (*abi_version)()                                           = nullptr;
@@ -91,6 +128,8 @@ struct Api {
 	void (*mem_region)(const void*, uint64_t, uint64_t, uint32_t, uint32_t, const uint8_t*, size_t) = nullptr; // v4
 	int32_t (*fault)(const void*, uint64_t, int32_t)                     = nullptr; // v4, signal context
 	int32_t (*fatal)(const void*, uint8_t*, size_t, size_t*)             = nullptr; // v4
+	void (*shader_record)(const void*, const ShaderRecord*)              = nullptr; // v5
+	uint32_t abi                                                        = 0;
 	void* ctx                                                           = nullptr;
 };
 
@@ -247,6 +286,27 @@ int32_t DriveWaitFlipDone(const void* /*ctx*/, int32_t /*index*/, uint64_t label
 	return 1;
 }
 
+int32_t DriveFlipBuffer(const void* /*ctx*/, uint32_t handle, int32_t index, FlipBuffer* out) {
+	if (out == nullptr) {
+		return 0;
+	}
+	Graphics::ImageInfo info {};
+	if (!VideoOut::VideoOutBufferImage(static_cast<int>(handle), index, &info)) {
+		return 0;
+	}
+	*out                   = FlipBuffer {};
+	out->size              = sizeof(FlipBuffer);
+	out->vk_format         = static_cast<uint32_t>(static_cast<VkFormat>(info.pixel_format));
+	out->address           = info.data.address;
+	out->metadata_address  = info.metadata.range.address;
+	out->width             = info.extent.width;
+	out->height            = info.extent.height;
+	out->guest_format      = static_cast<uint32_t>(info.guest_format);
+	out->bytes_per_element = info.bytes_per_block;
+	out->flags             = info.metadata.kind == Graphics::ImageMetadataKind::Dcc ? 1u : 0u;
+	return 1;
+}
+
 void Log(const void* /*ctx*/, const uint8_t* msg, size_t len) {
 	std::printf("%.*s\n", static_cast<int>(len), reinterpret_cast<const char*>(msg));
 	std::fflush(stdout);
@@ -341,16 +401,24 @@ void Initialize() {
 	     Bind(library, "psvi_ffi_mem_event", api.mem_event) && Bind(library, "psvi_ffi_lock_ring", api.lock_ring) &&
 	     Bind(library, "psvi_ffi_mem_region", api.mem_region) && Bind(library, "psvi_ffi_fault", api.fault) &&
 	     Bind(library, "psvi_ffi_fatal", api.fatal);
-	if (!ok || api.abi_version() != AbiVersion) {
-		std::printf("PSVI: %s: missing symbols or ABI version %u (want %u)\n", path,
-		            ok ? api.abi_version() : 0u, AbiVersion);
+	api.abi = ok ? api.abi_version() : 0u;
+	if (!ok || api.abi < AbiVersionMin || api.abi > AbiVersion) {
+		std::printf("PSVI: %s: missing symbols or ABI version %u (want %u..%u)\n", path, api.abi,
+		            AbiVersionMin, AbiVersion);
+		return;
+	}
+	if (api.abi >= 5 && !Bind(library, "psvi_ffi_shader_record", api.shader_record)) {
+		std::printf("PSVI: %s: ABI %u without psvi_ffi_shader_record\n", path, api.abi);
 		return;
 	}
 	// The host descriptions must outlive the context: static storage, never freed.
 	static const Host       host {sizeof(Host), HostTableAbi, nullptr, &ReadGuest, &ViewGuest, &Log};
 	static const DriveTable drive {sizeof(DriveTable), DriveTableVersion, nullptr, &DriveWriteLabel,
 	                               nullptr, &DriveWrite, &DriveClock, &DriveInterrupt, &DriveFlip,
-	                               &DriveWaitFlipDone};
+	                               &DriveWaitFlipDone, &DriveFlipBuffer};
+	// A version-4 library knows only the version-1 prefix (72 bytes, no flip_buffer).
+	static const DriveTable drive_v1 {DriveTableV1Size, 1, nullptr, &DriveWriteLabel, nullptr, &DriveWrite,
+	                                  &DriveClock, &DriveInterrupt, &DriveFlip, &DriveWaitFlipDone, nullptr};
 	const char* mode_env = std::getenv("KYTY_PSVI_MODE");
 	const bool  drive_mode = mode_env != nullptr && std::strcmp(mode_env, "drive") == 0;
 	if (mode_env != nullptr && !drive_mode && std::strcmp(mode_env, "observe") != 0) {
@@ -370,7 +438,8 @@ void Initialize() {
 			config.insert(brace + 1, empty ? R"("mode":"drive")" : R"("mode":"drive",)");
 		}
 	}
-	api.ctx = api.create(&host, drive_mode ? &drive : nullptr,
+	const DriveTable* drive_table = api.abi >= 5 ? &drive : &drive_v1;
+	api.ctx = api.create(&host, drive_mode ? drive_table : nullptr,
 	                     reinterpret_cast<const uint8_t*>(config.data()), config.size());
 	if (api.ctx == nullptr) {
 		std::printf("PSVI: psvi_ffi_create failed (config: %s)\n", config.c_str());
@@ -381,7 +450,8 @@ void Initialize() {
 		return;
 	}
 	g_api = api; // published before the flags; the guest has not started yet
-	std::printf("PSVI: %s loaded from %s\n", drive_mode ? "DRIVE mode (PSVI completes the title's GPU work)" : "observer", path);
+	std::printf("PSVI: %s loaded from %s (interface v%u)\n",
+	            drive_mode ? "DRIVE mode (PSVI completes the title's GPU work)" : "observer", path, api.abi);
 	Detail::g_drive.store(drive_mode, std::memory_order_release);
 	// KYTY_PSVI_WINDOW=1 (drive mode): PSVI presents into this window with its own Vulkan device;
 	// the emulator's swapchain is released first (one swapchain per native window).
@@ -498,7 +568,15 @@ void MemEvent(uint32_t kind, uint64_t addr, uint64_t len) {
 	g_api.mem_event(g_api.ctx, kind, addr, len);
 }
 
-void ShaderRegistered(uint64_t code_address, uint32_t shader_type, uint32_t code_bytes) {
+void ShaderRegistered(uint64_t code_address, uint32_t shader_type, uint32_t code_bytes, uint64_t user_data,
+                      uint64_t input_semantics, uint32_t num_input_semantics, uint32_t scratch_size_dwords) {
+	if (g_api.shader_record != nullptr) {
+		const ShaderRecord r {sizeof(ShaderRecord), shader_type,     code_address,          user_data,
+		                      input_semantics,      num_input_semantics, code_bytes,        scratch_size_dwords,
+		                      0};
+		g_api.shader_record(g_api.ctx, &r);
+		return;
+	}
 	g_api.shader(g_api.ctx, code_address, shader_type, code_bytes);
 }
 

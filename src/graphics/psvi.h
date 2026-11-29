@@ -59,7 +59,10 @@ void Submit(uint32_t queue, const uint32_t* commands, uint32_t dwords);
 void ReleaseRewind(const uint32_t* rewind);
 void Flip();
 void SuspendPoint();
-void ShaderRegistered(uint64_t code_address, uint32_t shader_type, uint32_t code_bytes);
+// Interface v5: the full registration record (user-data header, input semantics, scratch size) goes
+// to psvi_ffi_shader_record; a v4 library gets (address, type, size) through psvi_ffi_shader.
+void ShaderRegistered(uint64_t code_address, uint32_t shader_type, uint32_t code_bytes, uint64_t user_data,
+                      uint64_t input_semantics, uint32_t num_input_semantics, uint32_t scratch_size_dwords);
 // Drive mode: guest memory events for PSVI's coherence registry (1 unmapped, 2 streamed data
 // landed (AMPR read), 3 AMM map/unmap of streamed pages). Call only when Drive().
 void MemEvent(uint32_t kind, uint64_t addr, uint64_t len);

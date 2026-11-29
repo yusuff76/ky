@@ -656,7 +656,10 @@ int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile voi
 	ShaderMapUserData(base, map);
 	FrameCapture::ShaderMapped(base, map);
 	if (Psvi::On()) {
-		Psvi::ShaderRegistered(base, static_cast<uint32_t>(h->type), h->shader_size);
+		Psvi::ShaderRegistered(base, static_cast<uint32_t>(h->type), h->shader_size,
+		                       reinterpret_cast<uint64_t>(h->user_data),
+		                       reinterpret_cast<uint64_t>(h->input_semantics), h->num_input_semantics,
+		                       h->scratch_size_dw_per_thread);
 	}
 
 	EXIT_NOT_IMPLEMENTED((base & 0xFFFF0000000000FFull) != 0);
