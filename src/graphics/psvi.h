@@ -63,6 +63,10 @@ void ShaderRegistered(uint64_t code_address, uint32_t shader_type, uint32_t code
 // Drive mode: guest memory events for PSVI's coherence registry (1 unmapped, 2 streamed data
 // landed (AMPR read), 3 AMM map/unmap of streamed pages). Call only when Drive().
 void MemEvent(uint32_t kind, uint64_t addr, uint64_t len);
+// Drive mode (interface v4): the emulator's fault handler asks PSVI first (class-E ranges, the
+// protection-fault fallback of its write tracking). Async-signal-safe. True: handled, retry.
+// Call only when Drive().
+[[nodiscard]] bool Fault(uint64_t addr, bool write);
 
 } // namespace Libs::Graphics::Psvi
 

@@ -25,6 +25,10 @@ void Apply(Program* main_program);
 [[nodiscard]] bool TryServeLabelLoad(uint64_t pc, uint64_t fault_vaddr, void* native_context);
 void               VerifyLabelLoad(uint64_t fault_vaddr);
 
+// DYN_LOCKS (KYTY_GAME_PATCH_DYN_LOCKS=1): the ring the dynamic-resource lock hook appends to
+// (layout in dynLockHook.h, PSVI's PsviLockRing), or nullptr when the hook is not installed.
+[[nodiscard]] const void* DynLockRing(uint32_t* capacity);
+
 } // namespace TitlePatches
 
 } // namespace Loader

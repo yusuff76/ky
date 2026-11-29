@@ -11,7 +11,9 @@
 #include "kernel/pthread.h"
 #include "libs/agc.h"
 #include "loader/systemContent.h"
+#include "loader/titlePatches.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,7 +35,7 @@ namespace {
 // backend, so the live and the replay path read guest memory through the same adapter, and in drive
 // mode the drive table (PsviDriveVTable, version 1) through which PSVI performs what the guest
 // observes of its GPU. Versions and the struct sizes are checked on both sides.
-constexpr uint32_t AbiVersion     = 3;
+constexpr uint32_t AbiVersion     = 4;
 constexpr uint32_t DriveTableVersion = 1;
 constexpr uint32_t HostTableAbi   = 2;
 constexpr int32_t  MemOk          = 0;
@@ -85,6 +87,10 @@ struct Api {
 	int32_t (*attach_window)(const void*, const void*)                  = nullptr; // v3, drive mode
 	void (*host_counter)(const void*, uint32_t, uint64_t)               = nullptr; // v3, drive mode
 	void (*mem_event)(const void*, uint32_t, uint64_t, uint64_t)        = nullptr; // v3, drive mode
+	int32_t (*lock_ring)(const void*, const void*, uint32_t)             = nullptr; // v4
+	void (*mem_region)(const void*, uint64_t, uint64_t, uint32_t, uint32_t, const uint8_t*, size_t) = nullptr; // v4
+	int32_t (*fault)(const void*, uint64_t, int32_t)                     = nullptr; // v4, signal context
+	int32_t (*fatal)(const void*, uint8_t*, size_t, size_t*)             = nullptr; // v4
 	void* ctx                                                           = nullptr;
 };
 
@@ -97,6 +103,8 @@ bool                  g_toggle_stop = false;
 // psvi_view (zero-copy reads), psvi_verify (verification outputs), psvi_engine (1 = legacy scan
 // engine), psvi_wake (1 = wake the scan thread only every 64 events), psvi_record (0 -> 1 records
 // the configured number of frames; needs record_dir in KYTY_PSVI_CONFIG).
+constexpr int64_t kPassValue = INT64_MIN; // value_on: forward the toggle's value itself
+
 struct ForwardedToggle {
 	const char* toggle;
 	const char* option;
@@ -112,6 +120,10 @@ ForwardedToggle g_forwarded[] = {
     // psvi_coh=1/2 (coherence audit: GPU-read set / all direct memory; 0 off).
     {"psvi_affinity", "affinity", 1, 0, -1}, {"psvi_coh", "coherence", 1, 0, -1},
     {"psvi_coh_all", "coherence", 2, 0, -1},
+    // psvi_cohm=N passes N as the coherence mode (3 production: dynamic-resource locks, AMPR events,
+    // descriptor pools; 4 production + audit of all other memory, registered incrementally);
+    // psvi_coh_e=1: synthetic class-E range (the latest timer-query result page) fetched on fault.
+    {"psvi_cohm", "coherence", kPassValue, 0, -1}, {"psvi_coh_e", "coh_e", 1, 0, -1},
 };
 
 void* OpenLibrary(const char* path) {
@@ -185,7 +197,11 @@ int32_t DriveWriteLabel(const void* /*ctx*/, uint64_t addr, uint64_t value, uint
 	if ((bytes != 4 && bytes != 8) || !GuestRangeOk(addr, bytes)) {
 		return 1;
 	}
-	std::memcpy(reinterpret_cast<void*>(addr), &value, bytes);
+	// GPU-side writes go through the fault-free backing alias when the address is direct memory:
+	// they must not trip CPU write tracking or a class-E protected page (PSVI's coherence hooks).
+	if (!LibKernel::Memory::TryWriteBacking(addr, &value, bytes)) {
+		std::memcpy(reinterpret_cast<void*>(addr), &value, bytes);
+	}
 	return 0;
 }
 
@@ -193,7 +209,9 @@ int32_t DriveWrite(const void* /*ctx*/, uint64_t addr, const uint8_t* data, size
 	if (!GuestRangeOk(addr, len)) {
 		return 1;
 	}
-	std::memmove(reinterpret_cast<void*>(addr), data, len);
+	if (!LibKernel::Memory::TryWriteBacking(addr, data, len)) {
+		std::memmove(reinterpret_cast<void*>(addr), data, len);
+	}
 	return 0;
 }
 
@@ -247,6 +265,44 @@ bool Bind(void* library, const char* name, T& out) {
 	return out != nullptr;
 }
 
+// v4: every guest virtual range with its protection, memory type, kind and name, for the
+// coherence audit's classification (suspend-point thread, once per audit start).
+void SendRegionCensus() {
+	if (g_api.mem_region == nullptr) {
+		return;
+	}
+	uint64_t addr  = 0;
+	uint32_t count = 0;
+	LibKernel::Memory::VirtualQueryInfo info {};
+	while (count < 200000 &&
+	       LibKernel::Memory::KernelVirtualQuery(reinterpret_cast<const void*>(addr), 1, &info, sizeof(info)) == 0 &&
+	       info.end > addr) {
+		const uint32_t kind = (info.is_flexible ? 1u : 0u) | (info.is_direct ? 2u : 0u) | (info.is_stack ? 4u : 0u) |
+		                      (info.is_pooled ? 8u : 0u) | (info.is_committed ? 16u : 0u) |
+		                      (info.is_gpu_prt ? 32u : 0u) | (info.amm_usage ? 64u : 0u);
+		const auto type_kind = (static_cast<uint32_t>(info.memory_type) & 0xffffu) | (kind << 16);
+		g_api.mem_region(g_api.ctx, info.start, info.end - info.start, static_cast<uint32_t>(info.protection),
+		                 type_kind, reinterpret_cast<const uint8_t*>(info.name), strnlen(info.name, sizeof(info.name)));
+		addr = info.end;
+		count++;
+	}
+	std::printf("PSVI: region census: %u guest ranges sent\n", count);
+}
+
+// v4: the DYN_LOCKS title patch's ring (titlePatches.h), once it exists.
+bool g_ring_sent = false;
+void SendLockRing() {
+	if (g_ring_sent || g_api.lock_ring == nullptr) {
+		return;
+	}
+	uint32_t    capacity = 0;
+	const void* ring     = Loader::TitlePatches::DynLockRing(&capacity);
+	if (ring != nullptr) {
+		g_ring_sent = true;
+		std::printf("PSVI: dynamic-resource lock ring handed over: %d\n", g_api.lock_ring(g_api.ctx, ring, capacity));
+	}
+}
+
 } // namespace
 
 void Initialize() {
@@ -281,7 +337,9 @@ void Initialize() {
 	          Bind(library, "psvi_ffi_shutdown", api.shutdown);
 	ok = ok && Bind(library, "psvi_ffi_attach_window", api.attach_window) &&
 	     Bind(library, "psvi_ffi_host_counter", api.host_counter) &&
-	     Bind(library, "psvi_ffi_mem_event", api.mem_event);
+	     Bind(library, "psvi_ffi_mem_event", api.mem_event) && Bind(library, "psvi_ffi_lock_ring", api.lock_ring) &&
+	     Bind(library, "psvi_ffi_mem_region", api.mem_region) && Bind(library, "psvi_ffi_fault", api.fault) &&
+	     Bind(library, "psvi_ffi_fatal", api.fatal);
 	if (!ok || api.abi_version() != AbiVersion) {
 		std::printf("PSVI: %s: missing symbols or ABI version %u (want %u)\n", path,
 		            ok ? api.abi_version() : 0u, AbiVersion);
@@ -351,6 +409,23 @@ void Initialize() {
 	}
 	Detail::g_loaded.store(true, std::memory_order_release);
 	Detail::g_on.store(true, std::memory_order_release);
+	// Drive mode: PSVI is the title's GPU; if it fails (scan-thread panic, scan error, lost
+	// release) the title would wait for labels forever. Stop the run loudly instead.
+	if (drive_mode) {
+		std::thread([] {
+			for (;;) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				char   message[1024];
+				size_t needed = 0;
+				if (g_api.fatal(g_api.ctx, reinterpret_cast<uint8_t*>(message), sizeof(message) - 1, &needed) == 1) {
+					message[needed < sizeof(message) - 1 ? needed : sizeof(message) - 1] = '\0';
+					std::printf("PSVI FATAL (drive mode): %s\nPSVI: stopping the run\n", message);
+					std::fflush(stdout);
+					std::_Exit(3);
+				}
+			}
+		}).detach();
+	}
 	// The library stays loaded until the process ends (its scan thread may still run).
 }
 
@@ -392,13 +467,17 @@ void SuspendPoint() {
 				t.last = v;
 				// psvi_record acts on a change to 1 only; the others set their value on every change.
 				if (std::strcmp(t.option, "record") != 0 || v == 1) {
-					g_api.set_option(g_api.ctx, reinterpret_cast<const uint8_t*>(t.option), std::strlen(t.option),
-					                 v == 1 ? t.value_on : t.value_off);
+					if (t.value_on == kPassValue && v == 4) {
+						SendRegionCensus(); // the audit classifies by mapping: send them first
+					}
+					const int64_t value = t.value_on == kPassValue ? v : (v == 1 ? t.value_on : t.value_off);
+					g_api.set_option(g_api.ctx, reinterpret_cast<const uint8_t*>(t.option), std::strlen(t.option), value);
 				}
 			}
 		}
 	}
 	if (Drive()) {
+		SendLockRing();
 		uint64_t us1000 = 0;
 		uint64_t us30   = 0;
 		uint64_t other  = 0;
@@ -408,6 +487,10 @@ void SuspendPoint() {
 	if (On()) {
 		g_api.suspend_point(g_api.ctx);
 	}
+}
+
+bool Fault(uint64_t addr, bool write) {
+	return g_api.fault(g_api.ctx, addr, write ? 1 : 0) == 1;
 }
 
 void MemEvent(uint32_t kind, uint64_t addr, uint64_t len) {

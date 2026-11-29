@@ -1,5 +1,9 @@
 #include "loader/titlePatches.h"
 
+#include "loader/dynLockHook.h"
+
+#include "common/common.h"
+
 #include "common/labelGuard.h"
 #include "common/runtimeToggles.h"
 #include "common/virtualMemory.h"
@@ -19,6 +23,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace Loader::TitlePatches {
 
@@ -256,7 +266,64 @@ void LogSyncWordPages(const Program& program) {
 	}).detach();
 }
 
+// DYN_LOCKS (GTA VI 01.002.001, opt-in: KYTY_GAME_PATCH_DYN_LOCKS=1): every call of the
+// dynamic-resource lock 0x133e600 appends the locked buffer {address, size, type, base} to a ring
+// that PSVI drains once per frame (dynLockHook.h has the machine code). K6: a dynamic resource has
+// 2 or 3 buffers, each with its own unchanged descriptor, rewritten by the CPU after this lock;
+// 97 call sites in 39 functions, so the hook sits at the function entry (call-site independent).
+constexpr uint64_t kDynLockFn = 0x133e600;
+DynLockHook::Ring  g_dyn_ring;
+std::atomic<bool>  g_dyn_active {false};
+
+void* AllocateStub(size_t bytes) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#else
+	void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return p == MAP_FAILED ? nullptr : p;
+#endif
+}
+
+void SetupDynLocks(const Program& program) {
+	if (EnvSwitch("DYN_LOCKS") != 1) {
+		std::printf("Title patch DYN_LOCKS (PPSA38500 01.002.001): off (KYTY_GAME_PATCH_DYN_LOCKS=1 turns it on)\n");
+		return;
+	}
+	auto* entry = reinterpret_cast<uint8_t*>(program.base_vaddr + kDynLockFn);
+	if (std::memcmp(entry, DynLockHook::kOriginal, DynLockHook::kPatchBytes) != 0) {
+		std::printf("Title patch DYN_LOCKS: original bytes differ, not applied\n");
+		return;
+	}
+	auto* stub = static_cast<uint8_t*>(AllocateStub(4096));
+	if (stub == nullptr) {
+		std::printf("Title patch DYN_LOCKS: no executable stub memory, not applied\n");
+		return;
+	}
+	const uint64_t wrapper =
+	    DynLockHook::BuildStub(stub, reinterpret_cast<uint64_t>(stub), entry,
+	                           reinterpret_cast<uint64_t>(entry) + DynLockHook::kPatchBytes,
+	                           reinterpret_cast<uint64_t>(&g_dyn_ring), DynLockHook::kCapacity);
+	(void)Common::VirtualMemory::FlushInstructionCache(reinterpret_cast<uint64_t>(stub), DynLockHook::kStubBytes);
+	uint8_t bytes[DynLockHook::kPatchBytes];
+	DynLockHook::BuildEntry(bytes, wrapper);
+	std::memcpy(entry, bytes, sizeof(bytes));
+	(void)Common::VirtualMemory::FlushInstructionCache(reinterpret_cast<uint64_t>(entry), sizeof(bytes));
+	g_dyn_active.store(true, std::memory_order_release);
+	std::printf("Title patch DYN_LOCKS applied: dynamic-resource locks (0x%" PRIx64 ") logged to a %u-entry ring at %p\n",
+	            kDynLockFn, DynLockHook::kCapacity, static_cast<void*>(&g_dyn_ring));
+}
+
 } // namespace
+
+const void* DynLockRing(uint32_t* capacity) {
+	if (!g_dyn_active.load(std::memory_order_acquire)) {
+		return nullptr;
+	}
+	if (capacity != nullptr) {
+		*capacity = DynLockHook::kCapacity;
+	}
+	return &g_dyn_ring;
+}
 
 void Apply(Program* main_program) {
 	if (main_program == nullptr || main_program->base_vaddr == 0) {
@@ -303,6 +370,7 @@ void Apply(Program* main_program) {
 	}
 	if (title_id == "PPSA38500" && app_ver == "01.002.001") {
 		SetupLabelLoads(*main_program);
+		SetupDynLocks(*main_program);
 		LogSyncWordPages(*main_program);
 	}
 	std::fflush(stdout);

@@ -31,6 +31,7 @@
 #include "loader/guestInstructionPatcher.h"
 #include "loader/symbolDatabase.h"
 #include "loader/titlePatches.h"
+#include "graphics/psvi.h"
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
@@ -965,6 +966,12 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Write: access = GpuAccess::Write; break;
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
+		}
+		// Drive mode: PSVI's coherence hooks first (class-E GPU-written ranges fetched on a CPU
+		// access, the protection-fault fallback of its write tracking). Lock-free, no allocation.
+		if (Libs::Graphics::Psvi::Drive() &&
+		    Libs::Graphics::Psvi::Fault(info->access_violation_vaddr, access == GpuAccess::Write)) {
+			return true;
 		}
 		// Title patch LABEL_LOADS (titlePatches.h): a GTA VI timeline-label poll on a GPU-dirty
 		// page reads the label from the backing instead of waiting for a copy-back.
