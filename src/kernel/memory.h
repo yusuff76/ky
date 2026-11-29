@@ -234,6 +234,9 @@ struct CapturePhysical {
 	uint32_t kind;
 };
 [[nodiscard]] std::vector<CaptureRange>    CaptureRanges();
+// Changes whenever the guest range map changes (map, unmap, protection, type); read it before
+// CaptureRanges(): an unchanged value later means the list is still the same.
+[[nodiscard]] uint64_t                     CaptureRangesGeneration();
 [[nodiscard]] std::vector<CapturePhysical> CapturePhysicalBlocks();
 [[nodiscard]] bool                         ReplayAllocatePhysical(const CapturePhysical& block);
 [[nodiscard]] bool                         ReplayMapRange(const CaptureRange& range);

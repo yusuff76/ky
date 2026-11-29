@@ -673,6 +673,9 @@ private:
 
 	// Delta on the GPU thread between two packets; the time until it runs there is the wait.
 	void SyncDelta(bool& recorded) {
+		// On this thread, not the GPU thread (the range list takes the memory state lock): what the
+		// guest mapped before this call is followed from this call's memory record on.
+		UpdateMappings();
 		const auto requested = NowNs();
 		uint64_t   began     = 0;
 		Gpu().SendCommandSync([&] {
@@ -680,6 +683,258 @@ private:
 			recorded = Delta(Progress());
 		});
 		m_timing.sync_ns += began - requested;
+	}
+
+	// The guest keeps mapping and unmapping memory while the capture runs (a streamer maps new pages,
+	// fills them and points descriptors at them). When the range list changed since the last call:
+	// ranges no longer mapped stop being followed (the still-mapped parts of a partly unmapped one
+	// keep their state), and every mapped byte not followed yet becomes a new range whose pages all
+	// count as written, so this call's memory record holds its non-zero pages before the call (and
+	// later writes are compared every call). Pages that held captured bytes before (a re-map) start
+	// from a hash no content has, so zero pages are recorded there too. New ranges without CPU write
+	// access are compared at this call only (the GPU's later writes are replayed, as for the ranges
+	// at the start). Parts never seen before go into ranges.bin and snapshot.bin at the end.
+	void UpdateMappings() {
+		if (!m_follow_maps) return;
+		const auto generation = Memory::CaptureRangesGeneration();
+		if (generation == m_generation) return;
+		const auto started = NowNs();
+		m_generation       = generation;
+		m_map.checks++;
+		auto now = Memory::CaptureRanges();
+		if (now.size() == m_last_now.size() &&
+		    (now.empty() ||
+		     std::memcmp(now.data(), m_last_now.data(), now.size() * sizeof(Memory::CaptureRange)) == 0)) {
+			m_map.ns += NowNs() - started;
+			return;
+		}
+		m_map.changes++;
+		// The entries that differ from the last list (a changed entry counts as removed and added).
+		std::vector<const Memory::CaptureRange*>   added;
+		std::vector<std::pair<uint64_t, uint64_t>> removed;
+		for (size_t i = 0, j = 0; i < now.size() || j < m_last_now.size();) {
+			const auto& last = m_last_now;
+			if (j == last.size() || (i < now.size() && now[i].start < last[j].start)) {
+				added.push_back(&now[i++]);
+			} else if (i == now.size() || last[j].start < now[i].start) {
+				removed.emplace_back(last[j].start, last[j].start + last[j].size);
+				j++;
+			} else {
+				if (std::memcmp(&now[i], &last[j], sizeof(Memory::CaptureRange)) != 0) {
+					added.push_back(&now[i]);
+					removed.emplace_back(last[j].start, last[j].start + last[j].size);
+				}
+				i++;
+				j++;
+			}
+		}
+		// The parts of [start, end) the new list maps, as maximal runs of adjacent ranges.
+		const auto mapped_parts = [&](uint64_t start, uint64_t end, auto&& function) {
+			auto it = std::upper_bound(now.begin(), now.end(), start,
+			                           [](uint64_t a, const Memory::CaptureRange& r) { return a < r.start; });
+			if (it != now.begin() && std::prev(it)->start + std::prev(it)->size > start) --it;
+			uint64_t run_start = 0, run_end = 0;
+			bool     open = false;
+			for (; it != now.end() && it->start < end; ++it) {
+				const auto s = std::max(start, it->start);
+				const auto e = std::min(end, it->start + it->size);
+				if (open && s == run_end) {
+					run_end = e;
+					continue;
+				}
+				if (open) function(run_start, run_end);
+				run_start = s;
+				run_end   = e;
+				open      = true;
+			}
+			if (open) function(run_start, run_end);
+		};
+		// The followed range holding start, or the first one after it.
+		const auto first_active = [&](uint64_t start) {
+			auto it = m_active.upper_bound(start);
+			if (it != m_active.begin()) {
+				const auto previous = std::prev(it);
+				if (previous->first + m_ranges[previous->second].info.size > start) it = previous;
+			}
+			return it;
+		};
+		// Followed ranges where an entry went away or changed that are no longer wholly mapped:
+		// dropped; their still-mapped parts are kept as ranges of their own (same hashes and marks).
+		std::vector<uint32_t> lost;
+		for (const auto& [start, end]: removed) {
+			for (auto it = first_active(start); it != m_active.end() && it->first < end; ++it) {
+				const auto& info  = m_ranges[it->second].info;
+				bool        whole = false;
+				mapped_parts(info.start, info.start + info.size, [&](uint64_t s, uint64_t e) {
+					whole = s == info.start && e == info.start + info.size;
+				});
+				if (!whole) lost.push_back(it->second);
+			}
+		}
+		std::sort(lost.begin(), lost.end());
+		lost.erase(std::unique(lost.begin(), lost.end()), lost.end());
+		for (const auto index: lost) {
+			const auto info = m_ranges[index].info;
+			m_active.erase(info.start);
+			m_map.dropped++;
+			std::vector<std::pair<uint64_t, uint64_t>> keep;
+			mapped_parts(info.start, info.start + info.size, [&](uint64_t s, uint64_t e) { keep.emplace_back(s, e); });
+			uint64_t kept = 0;
+			for (const auto& [s, e]: keep) {
+				Range part;
+				part.info        = Clip(info, s, e);
+				const auto& old  = m_ranges[index];
+				part.tracked     = old.tracked;
+				part.one_shot    = old.one_shot;
+				const auto first = (s - info.start) / PageBytes;
+				const auto count = (e - s + PageBytes - 1) / PageBytes;
+				if (!old.hashes.empty()) {
+					part.hashes.assign(old.hashes.begin() + static_cast<std::ptrdiff_t>(first),
+					                   old.hashes.begin() + static_cast<std::ptrdiff_t>(first + count));
+				}
+				if (!old.written.empty()) {
+					part.written.assign(old.written.begin() + static_cast<std::ptrdiff_t>(first),
+					                    old.written.begin() + static_cast<std::ptrdiff_t>(first + count));
+				}
+				const auto part_index = static_cast<uint32_t>(m_ranges.size());
+				if (part.one_shot && part.tracked) m_one_shots.push_back(part_index);
+				m_active.emplace(s, part_index);
+				m_ranges.push_back(std::move(part)); // old is invalid from here
+				kept += e - s;
+				m_map.split++;
+			}
+			auto& range   = m_ranges[index];
+			range.active  = false;
+			range.tracked = false;
+			std::vector<uint64_t>().swap(range.hashes);
+			std::vector<uint8_t>().swap(range.written);
+			m_map.dropped_bytes += info.size - kept;
+		}
+		// Mapped bytes of new or changed entries that no range follows yet.
+		for (const auto* info: added) {
+			const auto                                 end = info->start + info->size;
+			std::vector<std::pair<uint64_t, uint64_t>> gaps;
+			auto                                       at = info->start;
+			for (auto it = first_active(at); at < end; ++it) {
+				if (it == m_active.end() || it->first >= end) {
+					gaps.emplace_back(at, end);
+					break;
+				}
+				if (it->first > at) gaps.emplace_back(at, it->first);
+				at = std::max(at, it->first + m_ranges[it->second].info.size);
+			}
+			for (const auto& [s, e]: gaps) AddRange(Clip(*info, s, e));
+		}
+		// Physical blocks allocated since: the replay places them before mapping the ranges.
+		for (const auto& block: Memory::CapturePhysicalBlocks()) {
+			const auto known = m_physical.find(block.start);
+			if (known != m_physical.end() && known->second.size == block.size) continue;
+			auto merged = block;
+			auto it     = m_physical.upper_bound(block.start);
+			if (it != m_physical.begin() && std::prev(it)->second.start + std::prev(it)->second.size > block.start) --it;
+			bool overlapped = false;
+			while (it != m_physical.end() && it->second.start < merged.start + merged.size) {
+				const auto end = std::max(merged.start + merged.size, it->second.start + it->second.size);
+				if (it->second.start < merged.start) {
+					merged.memory_type = it->second.memory_type;
+					merged.kind        = it->second.kind;
+					merged.start       = it->second.start;
+				}
+				merged.size = end - merged.start;
+				it          = m_physical.erase(it);
+				overlapped  = true;
+			}
+			m_physical.emplace(merged.start, merged);
+			(overlapped ? m_map.physical_merged : m_map.physical_added)++;
+		}
+		m_last_now   = std::move(now);
+		m_work_dirty = true;
+		m_map.ns += NowNs() - started;
+	}
+
+	void AddRange(const Memory::CaptureRange& info) {
+		Range range;
+		range.info     = info;
+		range.tracked  = true;
+		range.one_shot = (info.protection & 0x02) == 0;
+		const auto pages = (info.size + PageBytes - 1) / PageBytes;
+		range.hashes.resize(pages);
+		for (uint64_t page = 0; page < pages; page++) {
+			range.hashes[page] = ZeroPageHash(std::min(PageBytes, info.size - page * PageBytes));
+		}
+		// Bytes captured there before (a re-map): no hash matches, so every page is recorded.
+		const auto end = info.start + info.size;
+		ForCoverParts(m_seen_cover, info.start, end, true, [&](uint64_t s, uint64_t e) {
+			for (auto page = (s - info.start) / PageBytes; page < (e - info.start + PageBytes - 1) / PageBytes; page++) {
+				range.hashes[page] = ~range.hashes[page];
+			}
+		});
+		ForCoverParts(m_seen_cover, info.start, end, false, [&](uint64_t s, uint64_t e) {
+			m_seen.push_back(Clip(info, s, e));
+			m_appended.push_back(m_seen.back());
+			m_map.unseen_bytes += e - s;
+		});
+		AddCover(m_seen_cover, info.start, end);
+		if (m_soft_dirty) range.written.assign(pages, 1);
+		m_map.added++;
+		m_map.added_bytes += info.size;
+		m_total_bytes += info.size;
+		m_active.emplace(info.start, static_cast<uint32_t>(m_ranges.size()));
+		if (range.one_shot) m_one_shots.push_back(static_cast<uint32_t>(m_ranges.size()));
+		m_ranges.push_back(std::move(range));
+	}
+
+	// At the end: ranges.bin lists every range seen (the start's, then the parts of later ones not
+	// covered before; none overlap), the physical blocks seen, and snapshot.bin gets all-zero chunks
+	// for the added parts (readers treat an address without a chunk as unmapped). Both readers stay
+	// as they are: the replay maps every listed range at load and the memory records fill them.
+	bool WriteMappingChanges() {
+		if (!m_follow_maps || (m_appended.empty() && m_physical.size() == m_physical_at_start &&
+		                       m_map.physical_merged == 0)) {
+			return true;
+		}
+		std::sort(m_seen.begin(), m_seen.end(),
+		          [](const Memory::CaptureRange& a, const Memory::CaptureRange& b) { return a.start < b.start; });
+		std::vector<Memory::CapturePhysical> physical;
+		physical.reserve(m_physical.size());
+		for (const auto& [start, block]: m_physical) physical.push_back(block);
+		{
+			std::ofstream out(m_directory / "ranges.bin", std::ios::binary | std::ios::trunc);
+			const auto    count  = static_cast<uint32_t>(m_seen.size());
+			const auto    pcount = static_cast<uint32_t>(physical.size());
+			out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+			out.write(reinterpret_cast<const char*>(m_seen.data()),
+			          static_cast<std::streamsize>(sizeof(Memory::CaptureRange) * count));
+			out.write(reinterpret_cast<const char*>(&pcount), sizeof(pcount));
+			out.write(reinterpret_cast<const char*>(physical.data()),
+			          static_cast<std::streamsize>(sizeof(Memory::CapturePhysical) * pcount));
+			if (!out) return Fail("cannot rewrite ranges.bin");
+		}
+		std::ofstream snapshot(m_directory / "snapshot.bin", std::ios::binary | std::ios::app);
+		for (const auto& info: m_appended) {
+			for (uint64_t offset = 0; offset < info.size; offset += ChunkBytes) {
+				const ChunkHeader header {info.start + offset,
+				                          static_cast<uint32_t>(std::min(ChunkBytes, info.size - offset)), 0};
+				snapshot.write(reinterpret_cast<const char*>(&header), sizeof(header));
+				m_snapshot_bytes += sizeof(header);
+			}
+		}
+		if (!snapshot) return Fail("cannot append to snapshot.bin");
+		return true;
+	}
+
+	void ReportMappingChanges() const {
+		if (!m_follow_maps) return;
+		std::fprintf(stderr,
+		             "[frame-capture] mapping changes: %" PRIu64 " list reads, %" PRIu64 " changed; +%" PRIu64
+		             " ranges (%.1f MiB, %.1f MiB never mapped before), -%" PRIu64 " ranges (%.1f MiB unmapped), %" PRIu64
+		             " kept parts; ranges.bin %" PRIu64 " -> %zu ranges, physical %" PRIu64 " -> %zu blocks (%" PRIu64
+		             " merged); %.1f ms\n",
+		             m_map.checks, m_map.changes, m_map.added, static_cast<double>(m_map.added_bytes) / (1u << 20u),
+		             static_cast<double>(m_map.unseen_bytes) / (1u << 20u), m_map.dropped,
+		             static_cast<double>(m_map.dropped_bytes) / (1u << 20u), m_map.split, m_ranges_at_start,
+		             m_seen.size(), m_physical_at_start, m_physical.size(), m_map.physical_merged,
+		             static_cast<double>(m_map.ns) / 1e6);
 	}
 
 	enum ChunkMark : uint8_t { ChunkNone, ChunkSome, ChunkAll };
@@ -697,7 +952,70 @@ private:
 		bool                  tracked = false;
 		std::vector<uint64_t> hashes;
 		std::vector<uint8_t>  written; // soft-dirty: pages written since the start
+		// Mapping changes (UpdateMappings): active = still mapped; one_shot = mapped during the
+		// recording without CPU write access, compared once (its bytes at that call), then untracked.
+		bool active   = true;
+		bool one_shot = false;
 	};
+
+	// What following the guest's mapping changes did (printed at the end).
+	struct MapStats {
+		uint64_t checks = 0, changes = 0, added = 0, added_bytes = 0, unseen_bytes = 0, dropped = 0,
+		         dropped_bytes = 0, split = 0, physical_added = 0, physical_merged = 0, ns = 0;
+	};
+
+	static uint64_t ZeroPageHash(uint64_t bytes) {
+		static const std::vector<uint8_t> zero(PageBytes, 0);
+		static const uint64_t             full = XXH3_64bits(zero.data(), PageBytes);
+		return bytes == PageBytes ? full : XXH3_64bits(zero.data(), bytes);
+	}
+
+	// Merged [start, end) intervals, start -> end.
+	using Cover = std::map<uint64_t, uint64_t>;
+
+	static void AddCover(Cover& cover, uint64_t start, uint64_t end) {
+		auto next = cover.upper_bound(start);
+		if (next != cover.begin()) {
+			auto previous = std::prev(next);
+			if (previous->second >= start) {
+				start = previous->first;
+				end   = std::max(end, previous->second);
+				cover.erase(previous);
+			}
+		}
+		while (next != cover.end() && next->first <= end) {
+			end  = std::max(end, next->second);
+			next = cover.erase(next);
+		}
+		cover.emplace(start, end);
+	}
+
+	// Calls function(start, end) for each part of [start, end) that cover holds (in == true) or
+	// does not hold (in == false), in address order.
+	template <typename Function>
+	static void ForCoverParts(const Cover& cover, uint64_t start, uint64_t end, bool in, Function&& function) {
+		auto it = cover.upper_bound(start);
+		if (it != cover.begin() && std::prev(it)->second > start) --it;
+		auto at = start;
+		for (; it != cover.end() && it->first < end; ++it) {
+			const auto s = std::max(at, it->first);
+			const auto e = std::min(end, it->second);
+			if (!in && at < s) function(at, s);
+			if (in && s < e) function(s, e);
+			at = std::max(at, e);
+		}
+		if (!in && at < end) function(at, end);
+	}
+
+	// The part [start, end) of a range (the physical offset moves with the start, as the
+	// emulator's own range splits do).
+	static Memory::CaptureRange Clip(const Memory::CaptureRange& info, uint64_t start, uint64_t end) {
+		auto part = info;
+		if (info.type == Memory::CaptureRange::Direct) part.offset += start - info.start;
+		part.start = start;
+		part.size  = end - start;
+		return part;
+	}
 
 	bool Fail(const char* reason) {
 		Stop(reason);
@@ -717,8 +1035,22 @@ private:
 		std::filesystem::copy_file(LibKernel::FileSystem::GetRealFilename("/app0/sce_sys/param.json"),
 		                           m_directory / "param.json",
 		                           std::filesystem::copy_options::overwrite_existing, copy_error);
+		// Read before the list: a mapping change from here on is picked up by the first call.
+		m_generation        = Memory::CaptureRangesGeneration();
 		const auto ranges   = Memory::CaptureRanges();
 		const auto physical = Memory::CapturePhysicalBlocks();
+		// KYTY_FRAME_CAPTURE_MAP_CHANGES (default 1): ranges the guest maps while the capture runs are
+		// recorded from the call at which they appear (UpdateMappings); 0: only the ranges mapped at
+		// the start, as before.
+		m_follow_maps = EnvNumber("KYTY_FRAME_CAPTURE_MAP_CHANGES", 1) != 0;
+		if (m_follow_maps) {
+			m_last_now = ranges;
+			m_seen     = ranges;
+			for (const auto& info: ranges) AddCover(m_seen_cover, info.start, info.start + info.size);
+			for (const auto& block: physical) m_physical.emplace(block.start, block);
+			m_ranges_at_start   = ranges.size();
+			m_physical_at_start = physical.size();
+		}
 		{
 			std::ofstream out(m_directory / "ranges.bin", std::ios::binary);
 			const auto    count  = static_cast<uint32_t>(ranges.size());
@@ -739,6 +1071,7 @@ private:
 			range.info = info;
 			// Ranges the CPU can write are hashed for deltas; the GPU's own writes are replayed.
 			range.tracked = (info.protection & 0x02) != 0;
+			if (m_follow_maps) m_active.emplace(info.start, static_cast<uint32_t>(m_ranges.size()));
 			m_ranges.push_back(std::move(range));
 		}
 		// With the GPU held between two packets: the snapshot is its memory at the baseline.
@@ -1041,7 +1374,10 @@ private:
 	// The pages the CPU changed since the last call.
 	bool Delta(std::vector<Wait> progress) {
 		const auto delta_started = NowNs();
-		if (m_work.empty()) {
+		if (m_work_dirty) {
+			// The tracked ranges changed (the first call, or UpdateMappings / one-shot ranges).
+			m_work_dirty = false;
+			m_work.clear();
 			for (uint32_t index = 0; index < m_ranges.size(); index++) {
 				if (!m_ranges[index].tracked) continue;
 				for (uint64_t offset = 0; offset < m_ranges[index].info.size; offset += ChunkBytes) {
@@ -1049,12 +1385,15 @@ private:
 				}
 			}
 			m_marks.resize(m_work.size());
-			m_old_delta = std::getenv("KYTY_FRAME_CAPTURE_DELTA") != nullptr &&
-			              std::strcmp(std::getenv("KYTY_FRAME_CAPTURE_DELTA"), "old") == 0;
-			m_check_every = EnvNumber("KYTY_FRAME_CAPTURE_DELTA_CHECK", 0);
-			std::fprintf(stderr, "[frame-capture] delta: %zu chunks, %s%s\n", m_work.size(),
-			             m_old_delta ? "old marking (whole alias)" : "per-chunk marking",
-			             m_soft.Scanning() ? ", PAGEMAP_SCAN" : ", pagemap reads");
+			if (m_delta_calls == 0) {
+				m_old_delta = std::getenv("KYTY_FRAME_CAPTURE_DELTA") != nullptr &&
+				              std::strcmp(std::getenv("KYTY_FRAME_CAPTURE_DELTA"), "old") == 0;
+				m_check_every = EnvNumber("KYTY_FRAME_CAPTURE_DELTA_CHECK", 0);
+				std::fprintf(stderr, "[frame-capture] delta: %zu chunks, %s%s%s\n", m_work.size(),
+				             m_old_delta ? "old marking (whole alias)" : "per-chunk marking",
+				             m_soft.Scanning() ? ", PAGEMAP_SCAN" : ", pagemap reads",
+				             m_follow_maps ? ", following mapping changes" : "");
+			}
 		}
 		m_delta_calls++;
 		// Pass 1: which chunks have pages to compare.
@@ -1125,6 +1464,16 @@ private:
 				pages.insert(pages.end(), local.begin(), local.end());
 			}
 		});
+		// Ranges mapped without CPU write access were compared once, at the call they appeared.
+		for (const auto index: m_one_shots) {
+			auto& range = m_ranges[index];
+			if (!range.tracked) continue;
+			range.tracked = false;
+			std::vector<uint64_t>().swap(range.hashes);
+			std::vector<uint8_t>().swap(range.written);
+			m_work_dirty = true;
+		}
+		m_one_shots.clear();
 		m_hashed_pages += hashed;
 		m_timing.mark_ns += marked - delta_started;
 		m_timing.hash_ns += NowNs() - marked;
@@ -1256,10 +1605,12 @@ private:
 		if (!Write(std::move(end))) return;
 		m_calls.close();
 		WriteReference();
+		if (!WriteMappingChanges()) return;
+		ReportMappingChanges();
 		std::ofstream header(m_directory / "header.json");
 		header << "{\"magic\":\"kyty-frame-capture\",\"version\":" << CaptureVersion
 		       << ",\"start_flip\":" << m_start_flips << ",\"frames\":" << m_frames
-		       << ",\"calls\":" << m_ordinal << ",\"ranges\":" << m_ranges.size()
+		       << ",\"calls\":" << m_ordinal << ",\"ranges\":" << (m_follow_maps ? m_seen.size() : m_ranges.size())
 		       << ",\"guest_bytes\":" << m_total_bytes << ",\"snapshot_bytes\":" << m_snapshot_bytes
 		       << ",\"call_bytes\":" << m_call_bytes << ",\"reference_width\":" << m_reference_width
 		       << ",\"reference_height\":" << m_reference_height << "}\n";
@@ -1302,7 +1653,21 @@ private:
 		uint64_t offset;
 	};
 	std::vector<Work> m_work;
+	bool                        m_work_dirty = true; // m_work must be rebuilt (tracked ranges changed)
 	std::vector<ChunkMark>      m_marks; // per m_work item, for the current call
+	// Mapping changes (UpdateMappings).
+	bool                              m_follow_maps = false;
+	uint64_t                          m_generation  = 0;
+	std::vector<Memory::CaptureRange> m_last_now;           // the range list at the last change
+	std::vector<Memory::CaptureRange> m_seen;               // ranges.bin at the end
+	std::vector<Memory::CaptureRange> m_appended;           // parts of m_seen added after the start
+	Cover                             m_seen_cover;         // addresses of m_seen
+	std::map<uint64_t, uint32_t>      m_active;             // start -> m_ranges index, still mapped
+	std::vector<uint32_t>             m_one_shots;          // m_ranges compared at the next call only
+	std::map<uint64_t, Memory::CapturePhysical> m_physical; // start -> block, every block seen
+	uint64_t                          m_ranges_at_start   = 0;
+	uint64_t                          m_physical_at_start = 0;
+	MapStats                          m_map;
 	bool                        m_old_delta   = false;
 	uint64_t                    m_check_every = 0;
 	uint64_t                    m_delta_calls = 0;

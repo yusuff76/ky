@@ -201,6 +201,9 @@ static std::atomic<uint64_t> g_test_free_range_visits {0};
 // callback or a guest memory access. Readers outside an operation take the state lock shared.
 static std::recursive_mutex g_memory_operation_mutex;
 static std::shared_mutex    g_memory_state_mutex;
+// Bumped by every change to the guest range map (frame capture follows mappings made while it
+// records: CaptureRangesGeneration()). Written under g_memory_state_mutex held exclusively.
+static std::atomic<uint64_t> g_range_generation {0};
 
 #include "memoryAddressSpace.inc"
 
@@ -498,6 +501,8 @@ private:
 	}
 
 	void UpdatePageTableEntries(const Range& range, bool add) {
+		// Every insertion, removal, split, merge and edit of a range passes here.
+		g_range_generation.fetch_add(1, std::memory_order_relaxed);
 		if (!IsCommittedRangeType(range.type)) {
 			return;
 		}
@@ -3014,6 +3019,10 @@ bool TestGuestFreeRangeBounds() {
 	       !GuestFreeRangeContains(0x10000, 0x20000, 0x40000, 0x4000);
 }
 #endif
+
+uint64_t CaptureRangesGeneration() {
+	return g_range_generation.load(std::memory_order_acquire);
+}
 
 std::vector<CaptureRange> CaptureRanges() {
 	std::vector<CaptureRange> ranges;
