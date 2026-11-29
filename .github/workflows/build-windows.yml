@@ -12,6 +12,11 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Python 3.12 Ayarla
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Ninja ve glslang Kur
         run: choco install ninja vulkan-sdk -y --no-progress
 
@@ -21,7 +26,6 @@ jobs:
           version: '6.8.1'
           host: 'windows'
           target: 'desktop'
-          arch: 'win64_msvc2022_64'
           modules: 'qtnetwork'
 
       - name: CMake Yapilandir ve Derle
