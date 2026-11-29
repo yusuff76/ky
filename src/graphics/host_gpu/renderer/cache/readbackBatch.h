@@ -147,6 +147,16 @@ struct InPlaceReadbackInput {
 	       input.write_tick < input.current_tick;
 }
 
+// A mapped buffer can also be read after submitting its recorded producer. Never
+// use this for a writer whose commands have not been recorded yet.
+[[nodiscard]] constexpr bool CanSubmitForInPlace(InPlaceReadbackInput input,
+                                                 bool pending_write) noexcept {
+	return input.enabled && input.host_readable && input.dirty_bytes != 0 &&
+	       input.dirty_bytes <= MaxInPlaceReadback && !pending_write &&
+	       input.current_tick != 0 && input.write_tick <= input.current_tick &&
+	       (input.unsubmitted_write || input.write_tick == input.current_tick);
+}
+
 [[nodiscard]] constexpr ReadbackPath ChooseReadbackPath(ReadbackPathInput input) noexcept {
 	if (!input.detached) {
 		// The producer is in the open command buffer: it has to be submitted first anyway.

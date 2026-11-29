@@ -219,6 +219,21 @@ void TestInPlaceReadbackPath() {
 	Check(!CanReadInPlace({.enabled = true, .host_readable = true, .dirty_bytes = 1,
 	                       .write_tick = 2, .current_tick = 1}),
 	      "a future write tick is rejected");
+	using Libs::Graphics::ReadbackBatch::CanSubmitForInPlace;
+	auto recorded = ready;
+	recorded.write_tick = recorded.current_tick;
+	recorded.unsubmitted_write = true;
+	Check(CanSubmitForInPlace(recorded, false), "a recorded producer may be submitted and waited");
+	Check(!CanSubmitForInPlace(recorded, true), "unrecorded writes must use the fallback");
+	Check(!CanSubmitForInPlace(ready, false), "already submitted producer uses the old path");
+	recorded.write_tick++;
+	Check(!CanSubmitForInPlace(recorded, false), "future tick must not be read");
+	recorded.write_tick--;
+	recorded.host_readable = false;
+	Check(!CanSubmitForInPlace(recorded, false), "unmapped memory uses the fallback");
+	recorded.host_readable = true;
+	recorded.dirty_bytes = MaxInPlaceReadback + 1;
+	Check(!CanSubmitForInPlace(recorded, false), "large transfers use the fallback");
 }
 
 void TestReadbackPath() {
