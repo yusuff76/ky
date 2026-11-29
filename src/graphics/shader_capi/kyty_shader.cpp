@@ -771,6 +771,19 @@ const kyty_shader_sampler_resource* kyty_shader_module_samplers(const kyty_shade
 const kyty_shader_sampled_pair* kyty_shader_module_sampled_pairs(const kyty_shader_module* m, uint32_t* count) {
 	return ListOf(m, &kyty_shader_module::pairs, count);
 }
+kyty_shader_status kyty_shader_module_get_outputs(const kyty_shader_module* m,
+                                                  kyty_shader_stage_output* out, uint32_t capacity,
+                                                  uint32_t* count) {
+	if (m == nullptr || count == nullptr || (out == nullptr && capacity != 0)) {
+		return KYTY_SHADER_ERROR_INVALID_ARGUMENT;
+	}
+	const auto& outputs = m->info.info.outputs;
+	*count              = static_cast<uint32_t>(outputs.size());
+	for (size_t k = 0; k < outputs.size() && k < capacity; k++) {
+		out[k] = {static_cast<uint32_t>(outputs[k].kind), outputs[k].index, outputs[k].location};
+	}
+	return KYTY_SHADER_OK;
+}
 const kyty_shader_rect_parameter* kyty_shader_module_rect_parameters(const kyty_shader_module* m, uint32_t* count) {
 	return ListOf(m, &kyty_shader_module::rects, count);
 }

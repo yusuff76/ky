@@ -64,7 +64,7 @@ extern "C" {
 
 /* ABI version: major changes break the ABI (struct layouts, semantics); minor adds functions. */
 #define KYTY_SHADER_ABI_MAJOR 1
-#define KYTY_SHADER_ABI_MINOR 2
+#define KYTY_SHADER_ABI_MINOR 3
 #define KYTY_SHADER_ABI_VERSION ((KYTY_SHADER_ABI_MAJOR << 16) | KYTY_SHADER_ABI_MINOR)
 
 /* ------------------------------------------------------------------------------------------- */
@@ -782,6 +782,16 @@ KYTY_SHADER_API const uint32_t* kyty_shader_module_user_address_bases(const kyty
 KYTY_SHADER_API const uint32_t* kyty_shader_module_ray_query_tlases(const kyty_shader_module* module, uint32_t* pair_count);
 KYTY_SHADER_API const uint32_t* kyty_shader_module_user_data_registers(const kyty_shader_module* module, uint32_t* count);
 KYTY_SHADER_API const kyty_shader_rect_parameter* kyty_shader_module_rect_parameters(const kyty_shader_module* module, uint32_t* count);
+/* ABI 1.3: the module's stage outputs (CompiledShaderInfo outputs: IR::StageOutputKind as kind,
+ * 0 Position, 1 Parameter, 2 Mrt, 3 ObjectPrimitiveId, 4 Depth, 5 SampleMask, 6 PointSize,
+ * 7 ClipDistance, 8 CullDistance, 9 Layer, 10 ViewportIndex). Copies up to `capacity` entries into
+ * `out` (may be NULL with capacity 0) and sets *count to the total. Thread-safe. */
+typedef struct kyty_shader_stage_output {
+	uint32_t kind, index, location;
+} kyty_shader_stage_output;
+KYTY_SHADER_API kyty_shader_status kyty_shader_module_get_outputs(const kyty_shader_module* module,
+                                                                  kyty_shader_stage_output* out,
+                                                                  uint32_t capacity, uint32_t* count);
 /* The serialized CompiledShaderInfo / ResourceSpecialization (store record bytes). */
 KYTY_SHADER_API const uint8_t* kyty_shader_module_info_blob(const kyty_shader_module* module, size_t* size);
 KYTY_SHADER_API const uint8_t* kyty_shader_module_specialization(const kyty_shader_module* module, size_t* size);
