@@ -47,7 +47,11 @@
 #include <ctime>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+#include <linux/fs.h> // PAGEMAP_SCAN, when the headers are new enough
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 #else
@@ -307,6 +311,104 @@ uint64_t EnvNumber(const char* name, uint64_t fallback) {
 	return std::strtoull(text, nullptr, 0);
 }
 
+// KYTY_FRAME_CAPTURE_WHEN=ops:<N>[,frames:<M>][,after:<S>]: the capture starts at the first suspend
+// point after the title has rendered at least N draws + dispatches per frame for M consecutive
+// frames (default 30) and at least S seconds have passed since the recorder was created. The
+// per-frame figure is the PerfSummary draw/dispatch counters (KYTY_PERF_SUMMARY=1 must be set)
+// between two flips. Unset: the time / flip trigger (KYTY_FRAME_CAPTURE_AFTER_SECONDS, _AT_FLIP).
+class WhenTrigger {
+public:
+	WhenTrigger() {
+		const char* text = std::getenv("KYTY_FRAME_CAPTURE_WHEN");
+		if (text == nullptr || *text == '\0') return;
+		std::string spec(text);
+		size_t      at = 0;
+		while (at <= spec.size()) {
+			const auto end   = std::min(spec.find(',', at), spec.size());
+			const auto item  = spec.substr(at, end - at);
+			const auto colon = item.find(':');
+			if (colon != std::string::npos) {
+				const auto key   = item.substr(0, colon);
+				const auto value = std::strtoull(item.c_str() + colon + 1, nullptr, 0);
+				if (key == "ops") m_ops = value;
+				if (key == "frames") m_frames = std::max<uint64_t>(1, value);
+				if (key == "after") m_after_ns = value * 1000000000ull;
+			}
+			at = end + 1;
+		}
+		m_on = m_ops != 0;
+		if (!m_on) {
+			std::fprintf(stderr, "[frame-capture] KYTY_FRAME_CAPTURE_WHEN=%s: no ops:<N>, ignored\n", text);
+			return;
+		}
+		std::fprintf(stderr,
+		             "[frame-capture] trigger: >= %" PRIu64 " draws+dispatches per frame for %" PRIu64
+		             " consecutive frames, after %" PRIu64 " s%s\n",
+		             m_ops, m_frames, m_after_ns / 1000000000ull,
+		             Common::PerfSummary::Enabled() ? "" : " (KYTY_PERF_SUMMARY is off: counters may stay 0)");
+	}
+
+	[[nodiscard]] bool On() const { return m_on; }
+	[[nodiscard]] uint64_t AfterNs() const { return m_after_ns; }
+	[[nodiscard]] bool Met() const { return m_met.load(std::memory_order_acquire); }
+
+	// At every flip (any thread): the ops of the frame that just ended.
+	void OnFlip(uint64_t flip) {
+		if (!m_on || Met()) return;
+		namespace Perf = Common::PerfSummary;
+		const auto      total = Perf::Value(Perf::Counter::Draws) + Perf::Value(Perf::Counter::Dispatches);
+		std::lock_guard lock(m_mutex);
+		const auto      ops = total - m_last_total;
+		m_last_total        = total;
+		if (!m_primed) { // the first flip seen: the counters held everything since the start
+			m_primed = true;
+			return;
+		}
+		if (ops >= m_ops) {
+			m_run++;
+			m_run_ops += ops;
+		} else {
+			m_run     = 0;
+			m_run_ops = 0;
+		}
+		if (m_run >= m_frames) {
+			m_met_flip = flip;
+			m_met_ops  = ops;
+			m_met_mean = static_cast<double>(m_run_ops) / static_cast<double>(m_run);
+			m_met.store(true, std::memory_order_release);
+		}
+	}
+
+	// Once, when the capture fires: the moment and the op rate.
+	void Report(uint64_t seconds_ns, uint64_t flips) {
+		std::lock_guard lock(m_mutex);
+		std::fprintf(stderr,
+		             "[frame-capture] trigger fired at t=%.1f s, flip %" PRIu64 ": ops condition met at flip %" PRIu64
+		             " (last frame %" PRIu64 " ops, mean %.0f ops/frame over %" PRIu64 " frames)\n",
+		             static_cast<double>(seconds_ns) / 1e9, flips, m_met_flip, m_met_ops, m_met_mean, m_run);
+	}
+
+private:
+	bool              m_on       = false;
+	uint64_t          m_ops      = 0;
+	uint64_t          m_frames   = 30;
+	uint64_t          m_after_ns = 0;
+	std::mutex        m_mutex;
+	bool              m_primed     = false;
+	uint64_t          m_last_total = 0;
+	uint64_t          m_run        = 0;
+	uint64_t          m_run_ops    = 0;
+	uint64_t          m_met_flip   = 0;
+	uint64_t          m_met_ops    = 0;
+	double            m_met_mean   = 0.0;
+	std::atomic<bool> m_met {false};
+};
+
+WhenTrigger& When() {
+	static WhenTrigger trigger;
+	return trigger;
+}
+
 GuestGpu& Gpu() {
 	auto* renderer = AgcRenderer();
 	EXIT_IF(renderer == nullptr);
@@ -371,7 +473,19 @@ public:
 		works = works && Read(address, 1, &entry) && !Dirty(entry);
 		probe[0] = 2;
 		works = works && Read(address, 1, &entry) && Dirty(entry);
+		// The run scan must see the same: the page dirty now, and nothing after a clear.
+		m_scan = works && EnvNumber("KYTY_FRAME_CAPTURE_PAGEMAP_SCAN", 1) != 0;
+		if (m_scan) {
+			uint64_t seen = 0;
+			m_scan = ForDirty(address, 1, [&](uint64_t) { seen++; }) && seen == 1;
+			if (m_scan) {
+				works = Clear();
+				seen  = 0;
+				m_scan = works && ForDirty(address, 1, [&](uint64_t) { seen++; }) && seen == 0;
+			}
+		}
 		munmap(const_cast<uint8_t*>(probe), PageBytes);
+		// Clear() above ran again after the probe write; the snapshot follows it, so nothing is lost.
 		return works;
 #else
 		return false;
@@ -392,6 +506,56 @@ public:
 
 	static bool Dirty(uint64_t entry) { return ((entry >> 55u) & 1u) != 0; }
 
+	// PAGEMAP_SCAN (Linux 6.7+) answers with the runs of soft-dirty pages instead of a word per
+	// page; Start() checks it gives the same answer as the pagemap reads on its probe page.
+	[[nodiscard]] bool Scanning() const { return m_scan; }
+
+	// Calls mark(i) for each page i in [0, pages) from `address` whose soft-dirty bit is set.
+	template <typename Mark>
+	bool ForDirty(uint64_t address, uint64_t pages, Mark&& mark) const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+#ifdef PAGEMAP_SCAN
+		if (m_scan) {
+			std::array<page_region, 64> regions {};
+			const uint64_t              end   = address + pages * PageBytes;
+			uint64_t                    start = address;
+			while (start < end) {
+				pm_scan_arg arg {};
+				arg.size          = sizeof(arg);
+				arg.start         = start;
+				arg.end           = end;
+				arg.vec           = reinterpret_cast<uint64_t>(regions.data());
+				arg.vec_len       = regions.size();
+				arg.category_mask = PAGE_IS_SOFT_DIRTY;
+				arg.return_mask   = PAGE_IS_SOFT_DIRTY;
+				const auto found  = ioctl(m_pagemap, PAGEMAP_SCAN, &arg);
+				if (found < 0) return false;
+				for (long i = 0; i < found; i++) {
+					const auto first = std::max<uint64_t>(regions[i].start, address);
+					const auto last  = std::min<uint64_t>(regions[i].end, end);
+					for (auto at = first; at < last; at += PageBytes) mark((at - address) / PageBytes);
+				}
+				if (arg.walk_end <= start) return found >= 0 && static_cast<size_t>(found) < regions.size();
+				start = arg.walk_end;
+			}
+			return true;
+		}
+#endif
+		std::array<uint64_t, ChunkBytes / PageBytes> entries;
+		for (uint64_t first = 0; first < pages; first += entries.size()) {
+			const auto count = std::min<uint64_t>(entries.size(), pages - first);
+			if (!Read(address + first * PageBytes, count, entries.data())) return false;
+			for (uint64_t page = 0; page < count; page++) {
+				if (Dirty(entries[page])) mark(first + page);
+			}
+		}
+		return true;
+#else
+		static_cast<void>(address), static_cast<void>(pages), static_cast<void>(mark);
+		return false;
+#endif
+	}
+
 	static bool Clear() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		const int file = open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
@@ -405,7 +569,8 @@ public:
 	}
 
 private:
-	int m_pagemap = -1;
+	int  m_pagemap = -1;
+	bool m_scan    = false;
 };
 
 class Recorder {
@@ -416,8 +581,10 @@ public:
 	      m_after_ns(after_seconds * 1000000000ull), m_frames(frames), m_created(NowNs()) {}
 
 	void Record(Call call) {
+		const auto      entered = NowNs();
 		std::lock_guard lock(m_mutex);
 		if (m_state == State::Done) return;
+		const auto locked = NowNs();
 		// The main port (bus type 0), whose image the capture keeps as the replay's reference.
 		if (call.kind == CallKind::VideoOut && call.args.size() >= 4 &&
 		    static_cast<VideoOutCallKind>(call.args[0]) == VideoOutCallKind::Open &&
@@ -434,7 +601,11 @@ public:
 			    static_cast<VideoOutCallKind>(call.args[0]) != VideoOutCallKind::SubmitFlip) {
 				m_prologue.push_back(call);
 			}
-			if (flips < m_at_flip || NowNs() - m_created < m_after_ns) return;
+			if (When().On()) {
+				if (!When().Met() || NowNs() - m_created < When().AfterNs()) return;
+			} else if (flips < m_at_flip || NowNs() - m_created < m_after_ns) {
+				return;
+			}
 			// A capture begins and ends at the guest's suspend point, its frame boundary, and
 			// first lets the GPU finish what it has: commands still running at the start are not
 			// in the capture, and neither is what they leave in GPU memory for the next frame
@@ -451,6 +622,7 @@ public:
 				DrainGpu();
 				flips = Flips().load(std::memory_order_acquire); // the drained frame's flip
 			}
+			if (When().On()) When().Report(NowNs() - m_created, flips);
 			if (!Start(flips)) return;
 			started_now = true;
 			if (call.kind == CallKind::VideoOut &&
@@ -459,6 +631,10 @@ public:
 			}
 		}
 		const Common::CompilePause::Scope hold;
+		if (!started_now) {
+			m_timing.calls++;
+			m_timing.lock_ns += locked - entered;
+		}
 		while (m_marked_flips < flips) {
 			Call marker;
 			marker.kind = CallKind::FrameEnd;
@@ -469,7 +645,7 @@ public:
 			if (call.kind == CallKind::SuspendPoint && !started_now && ++m_points >= m_frames) {
 				// What the guest wrote since the last call belongs to the recorded frames.
 				bool recorded = false;
-				Gpu().SendCommandSync([&] { recorded = Delta(Progress()); });
+				SyncDelta(recorded);
 				if (recorded) Finish();
 				return;
 			}
@@ -482,12 +658,39 @@ public:
 		// Between two packets of the GPU, so the record holds exactly what the GPU had written
 		// when it stood at these packets, and the replay can hold it there.
 		bool recorded = false;
-		Gpu().SendCommandSync([&] { recorded = Delta(Progress()); });
-		if (recorded) Write(std::move(call));
+		SyncDelta(recorded);
+		if (recorded) {
+			const auto writing = NowNs();
+			Write(std::move(call));
+			m_timing.write_ns += NowNs() - writing;
+		}
+		m_timing.call_ns += NowNs() - locked;
+		if (m_timing.calls % 200 == 0) ReportTiming("so far");
 	}
 
 private:
 	enum class State { Waiting, Recording, Done };
+
+	// Delta on the GPU thread between two packets; the time until it runs there is the wait.
+	void SyncDelta(bool& recorded) {
+		const auto requested = NowNs();
+		uint64_t   began     = 0;
+		Gpu().SendCommandSync([&] {
+			began    = NowNs();
+			recorded = Delta(Progress());
+		});
+		m_timing.sync_ns += began - requested;
+	}
+
+	enum ChunkMark : uint8_t { ChunkNone, ChunkSome, ChunkAll };
+
+	// Where the time of the recorded calls goes (KYTY_FRAME_CAPTURE: printed every 200 calls).
+	struct Timing {
+		uint64_t calls = 0, lock_ns = 0, sync_ns = 0, mark_ns = 0, hash_ns = 0, write_ns = 0, call_ns = 0, pages = 0;
+	};
+	struct Check {
+		uint64_t calls = 0, new_only = 0, old_only = 0;
+	};
 
 	struct Range {
 		Memory::CaptureRange          info;
@@ -730,8 +933,114 @@ private:
 		return progress;
 	}
 
+	// Pass 1 of Delta, the old way (KYTY_FRAME_CAPTURE_DELTA=old, and the reference of
+	// KYTY_FRAME_CAPTURE_DELTA_CHECK): the soft-dirty bits of the WHOLE backing alias first.
+	bool ReadAliasBits(std::vector<uint8_t>& alias) const {
+		constexpr uint64_t AliasPiece = 4096; // pages per pagemap read
+		const auto         base       = Memory::BackingAliasBase();
+		const auto         count      = Memory::BackingAliasSize() / PageBytes;
+		std::atomic<bool>  soft {true};
+		alias.assign(count, 0);
+		Common::ParallelFor((count + AliasPiece - 1) / AliasPiece, [&](size_t piece) {
+			const auto            first = piece * AliasPiece;
+			const auto            pages = std::min<uint64_t>(AliasPiece, count - first);
+			std::vector<uint64_t> entries(pages);
+			if (!m_soft.Read(base + first * PageBytes, pages, entries.data())) {
+				soft = false;
+				return;
+			}
+			for (uint64_t page = 0; page < pages; page++) {
+				alias[first + page] = SoftDirty::Dirty(entries[page]) ? 1 : 0;
+			}
+		});
+		return soft;
+	}
+
+	// The old per-chunk marking: `written` (a page per byte, of the chunk) gets every page whose
+	// soft-dirty bit is set or whose alias page's is. ChunkAll: the bits could not be read.
+	ChunkMark MarkOld(const Range& range, uint64_t offset, const std::vector<uint8_t>& alias,
+	                  uint8_t* written) const {
+		const auto size  = std::min(ChunkBytes, range.info.size - offset);
+		const auto count = (size + PageBytes - 1) / PageBytes;
+		std::array<uint64_t, ChunkBytes / PageBytes> entries;
+		if (!m_soft.Read(range.info.start + offset, count, entries.data())) return ChunkAll;
+		bool any = false;
+		for (uint64_t page = 0; page < count; page++) {
+			if (written[page] == 0 && !SoftDirty::Dirty(entries[page])) {
+				const auto backing = Memory::BackingOffset(range.info.start + offset + page * PageBytes);
+				if (backing / PageBytes >= alias.size() || alias[backing / PageBytes] == 0) continue;
+			}
+			written[page] = 1;
+			any           = true;
+		}
+		return any ? ChunkSome : ChunkNone;
+	}
+
+	// The new per-chunk marking, the same set of pages: the chunk's own soft-dirty bits, then the
+	// alias bits of only the alias pages that back its not yet marked pages (coalesced runs; the
+	// emulator's own writes go through the alias). Pages marked before are not looked up again.
+	ChunkMark MarkNew(const Range& range, uint64_t offset, uint8_t* written) const {
+		const auto size  = std::min(ChunkBytes, range.info.size - offset);
+		const auto count = (size + PageBytes - 1) / PageBytes;
+		bool       open  = false;
+		bool       any   = false;
+		for (uint64_t page = 0; page < count; page++) {
+			if (written[page] != 0) {
+				any = true;
+			} else {
+				open = true;
+			}
+		}
+		if (!open) return ChunkSome; // every page is compared anyway
+		const auto start = range.info.start + offset;
+		if (!m_soft.ForDirty(start, count, [&](uint64_t page) {
+			    written[page] = 1;
+			    any           = true;
+		    })) {
+			return ChunkAll;
+		}
+		const auto alias_base  = Memory::BackingAliasBase();
+		const auto alias_pages = Memory::BackingAliasSize() / PageBytes;
+		bool       failed      = false;
+		uint64_t   run_page = 0, run_alias = 0, run_count = 0;
+		const auto flush = [&] {
+			if (run_count == 0 || failed) return;
+			if (!m_soft.ForDirty(alias_base + run_alias * PageBytes, run_count, [&](uint64_t page) {
+				    written[run_page + page] = 1;
+				    any                      = true;
+			    })) {
+				failed = true;
+			}
+			run_count = 0;
+		};
+		for (uint64_t page = 0; page < count; page++) {
+			if (written[page] != 0) {
+				flush();
+				continue;
+			}
+			const auto backing = Memory::BackingOffset(start + page * PageBytes);
+			if (backing == UINT64_MAX || backing / PageBytes >= alias_pages) {
+				flush();
+				continue;
+			}
+			const auto alias = backing / PageBytes;
+			if (run_count != 0 && run_page + run_count == page && run_alias + run_count == alias) {
+				run_count++;
+				continue;
+			}
+			flush();
+			run_page  = page;
+			run_alias = alias;
+			run_count = 1;
+		}
+		flush();
+		if (failed) return ChunkAll;
+		return any ? ChunkSome : ChunkNone;
+	}
+
 	// The pages the CPU changed since the last call.
 	bool Delta(std::vector<Wait> progress) {
+		const auto delta_started = NowNs();
 		if (m_work.empty()) {
 			for (uint32_t index = 0; index < m_ranges.size(); index++) {
 				if (!m_ranges[index].tracked) continue;
@@ -739,59 +1048,48 @@ private:
 					m_work.push_back({index, offset});
 				}
 			}
+			m_marks.resize(m_work.size());
+			m_old_delta = std::getenv("KYTY_FRAME_CAPTURE_DELTA") != nullptr &&
+			              std::strcmp(std::getenv("KYTY_FRAME_CAPTURE_DELTA"), "old") == 0;
+			m_check_every = EnvNumber("KYTY_FRAME_CAPTURE_DELTA_CHECK", 0);
+			std::fprintf(stderr, "[frame-capture] delta: %zu chunks, %s%s\n", m_work.size(),
+			             m_old_delta ? "old marking (whole alias)" : "per-chunk marking",
+			             m_soft.Scanning() ? ", PAGEMAP_SCAN" : ", pagemap reads");
 		}
-		// The emulator's own writes (buffer and image write-backs) go through the alias.
-		constexpr uint64_t   AliasPiece = 4096; // pages per pagemap read
-		std::vector<uint8_t> alias;
-		std::atomic<bool>    soft {m_soft_dirty};
+		m_delta_calls++;
+		// Pass 1: which chunks have pages to compare.
+		std::fill(m_marks.begin(), m_marks.end(), ChunkAll);
 		if (m_soft_dirty) {
-			const auto base  = Memory::BackingAliasBase();
-			const auto count = Memory::BackingAliasSize() / PageBytes;
-			alias.resize(count);
-			Common::ParallelFor((count + AliasPiece - 1) / AliasPiece, [&](size_t piece) {
-				const auto            first = piece * AliasPiece;
-				const auto            pages = std::min<uint64_t>(AliasPiece, count - first);
-				std::vector<uint64_t> entries(pages);
-				if (!m_soft.Read(base + first * PageBytes, pages, entries.data())) {
-					soft = false;
-					return;
-				}
-				for (uint64_t page = 0; page < pages; page++) {
-					alias[first + page] = SoftDirty::Dirty(entries[page]) ? 1 : 0;
-				}
-			});
+			const bool check = !m_old_delta && m_check_every != 0 && m_delta_calls % m_check_every == 0;
+			std::vector<std::vector<uint8_t>> before;
+			if (check) {
+				before.reserve(m_ranges.size());
+				for (const auto& range: m_ranges) before.push_back(range.written);
+			}
+			std::vector<uint8_t> alias;
+			if (!m_old_delta || ReadAliasBits(alias)) {
+				Common::ParallelFor(m_work.size(), [&](size_t item) {
+					auto&      range   = m_ranges[m_work[item].range];
+					auto*      written = range.written.data() + m_work[item].offset / PageBytes;
+					m_marks[item] = m_old_delta ? MarkOld(range, m_work[item].offset, alias, written)
+					                            : MarkNew(range, m_work[item].offset, written);
+				});
+			}
+			if (check) CheckMarks(before);
 		}
+		const auto marked = NowNs();
 		std::vector<uint8_t>  pages;
 		std::mutex            pages_mutex;
 		std::atomic<uint64_t> hashed {0};
+		// Pass 2: compare the marked pages with their hashes; changed ones go into the record.
 		Common::ParallelFor(m_work.size(), [&](size_t item) {
+			if (m_marks[item] == ChunkNone) return;
 			auto&      range  = m_ranges[m_work[item].range];
 			const auto offset = m_work[item].offset;
 			const auto size   = std::min(ChunkBytes, range.info.size - offset);
 			const auto count  = (size + PageBytes - 1) / PageBytes;
 			const auto first  = offset / PageBytes;
-			bool       all    = !soft.load(std::memory_order_relaxed);
-			if (!all) {
-				std::array<uint64_t, ChunkBytes / PageBytes> entries;
-				if (m_soft.Read(range.info.start + offset, count, entries.data())) {
-					bool any = false;
-					for (uint64_t page = 0; page < count; page++) {
-						auto& written = range.written[first + page];
-						if (written == 0 && !SoftDirty::Dirty(entries[page])) {
-							const auto backing =
-							    Memory::BackingOffset(range.info.start + offset + page * PageBytes);
-							if (backing / PageBytes >= alias.size() || alias[backing / PageBytes] == 0) {
-								continue;
-							}
-						}
-						written = 1;
-						any     = true;
-					}
-					if (!any) return;
-				} else {
-					all = true;
-				}
-			}
+			const bool all    = m_marks[item] == ChunkAll;
 			std::vector<uint8_t> bytes;
 			std::vector<uint8_t> local;
 			// Runs of pages to compare: all of the chunk, or the pages written since the start.
@@ -828,12 +1126,73 @@ private:
 			}
 		});
 		m_hashed_pages += hashed;
+		m_timing.mark_ns += marked - delta_started;
+		m_timing.hash_ns += NowNs() - marked;
+		m_timing.pages += hashed;
 		if (pages.empty()) return true;
 		Call call;
 		call.kind  = CallKind::Memory;
 		call.blob  = std::move(pages);
 		call.waits = std::move(progress);
-		return Write(std::move(call));
+		const auto written = NowNs();
+		const bool ok      = Write(std::move(call));
+		m_timing.write_ns += NowNs() - written;
+		return ok;
+	}
+
+	// KYTY_FRAME_CAPTURE_DELTA_CHECK=N: every Nth call, the pages the old marking finds (read
+	// after the new one) must include every page the new one marked; the old marking may find
+	// more only through guest writes made between the two reads (soft-dirty bits stay set).
+	void CheckMarks(const std::vector<std::vector<uint8_t>>& before) {
+		std::vector<uint8_t> alias;
+		if (!ReadAliasBits(alias)) {
+			std::fprintf(stderr, "[frame-capture] delta check: alias bits unreadable\n");
+			return;
+		}
+		std::atomic<uint64_t> new_only {0}, old_only {0}, both {0}, all_chunks {0};
+		Common::ParallelFor(m_work.size(), [&](size_t item) {
+			const auto& range = m_ranges[m_work[item].range];
+			const auto  index = m_work[item].range;
+			const auto  first = m_work[item].offset / PageBytes;
+			const auto  size  = std::min(ChunkBytes, range.info.size - m_work[item].offset);
+			const auto  count = (size + PageBytes - 1) / PageBytes;
+			std::array<uint8_t, ChunkBytes / PageBytes> old_marks {};
+			std::memcpy(old_marks.data(), before[index].data() + first, count);
+			if (MarkOld(range, m_work[item].offset, alias, old_marks.data()) == ChunkAll ||
+			    m_marks[item] == ChunkAll) {
+				all_chunks++;
+				return;
+			}
+			for (uint64_t page = 0; page < count; page++) {
+				const bool n = range.written[first + page] != 0;
+				const bool o = old_marks[page] != 0;
+				if (n && o) both++;
+				if (n && !o) new_only++;
+				if (o && !n) old_only++;
+			}
+		});
+		m_check.calls++;
+		m_check.new_only += new_only;
+		m_check.old_only += old_only;
+		std::fprintf(stderr,
+		             "[frame-capture] delta check (call %" PRIu64 "): %" PRIu64 " pages marked by both, %" PRIu64
+		             " only by the new marking (must be 0), %" PRIu64 " only by the old one (later writes), %" PRIu64
+		             " unreadable chunks\n",
+		             m_delta_calls, both.load(), new_only.load(), old_only.load(), all_chunks.load());
+	}
+
+	void ReportTiming(const char* when) const {
+		const auto calls = std::max<uint64_t>(1, m_timing.calls);
+		const auto ms    = [&](uint64_t ns) { return static_cast<double>(ns) / 1e6 / static_cast<double>(calls); };
+		const auto wall  = static_cast<double>(NowNs() - m_origin) / 1e9;
+		std::fprintf(stderr,
+		             "[frame-capture] recorder %s: %" PRIu64 " recorded calls in %.1f s (%.1f/s); per call ms: lock wait %.2f, "
+		             "GPU-thread wait %.2f, delta marking %.2f, delta hashing %.2f (%.0f pages), record writes %.2f, "
+		             "whole call %.2f\n",
+		             when, m_timing.calls, wall, static_cast<double>(m_timing.calls) / std::max(1e-9, wall),
+		             ms(m_timing.lock_ns), ms(m_timing.sync_ns), ms(m_timing.mark_ns), ms(m_timing.hash_ns),
+		             static_cast<double>(m_timing.pages) / static_cast<double>(calls), ms(m_timing.write_ns),
+		             ms(m_timing.call_ns));
 	}
 
 	bool Write(Call call) {
@@ -904,6 +1263,13 @@ private:
 		       << ",\"guest_bytes\":" << m_total_bytes << ",\"snapshot_bytes\":" << m_snapshot_bytes
 		       << ",\"call_bytes\":" << m_call_bytes << ",\"reference_width\":" << m_reference_width
 		       << ",\"reference_height\":" << m_reference_height << "}\n";
+		ReportTiming("total");
+		if (m_check.calls != 0) {
+			std::fprintf(stderr,
+			             "[frame-capture] delta check total: %" PRIu64 " checked calls, %" PRIu64
+			             " pages only in the new marking (must be 0), %" PRIu64 " only in the old one\n",
+			             m_check.calls, m_check.new_only, m_check.old_only);
+		}
 		m_state = State::Done;
 		m_ranges.clear();
 		std::fprintf(stderr,
@@ -936,6 +1302,12 @@ private:
 		uint64_t offset;
 	};
 	std::vector<Work> m_work;
+	std::vector<ChunkMark>      m_marks; // per m_work item, for the current call
+	bool                        m_old_delta   = false;
+	uint64_t                    m_check_every = 0;
+	uint64_t                    m_delta_calls = 0;
+	Timing                      m_timing;
+	Check                       m_check;
 	std::ofstream               m_snapshot;
 	std::ofstream               m_calls;
 	std::array<uint64_t, GuestGpu::PacingQueues> m_baseline {};
@@ -2044,7 +2416,8 @@ bool Replaying() noexcept {
 }
 
 void NoteFlip() noexcept {
-	Flips().fetch_add(1, std::memory_order_acq_rel);
+	const auto flip = Flips().fetch_add(1, std::memory_order_acq_rel) + 1;
+	if (Active() != nullptr) When().OnFlip(flip);
 	auto& replay = Replay();
 	if (replay.replaying) {
 		const auto      now = NowNs();

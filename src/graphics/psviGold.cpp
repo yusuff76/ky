@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -33,6 +34,11 @@
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 #include <zstd.h>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace Libs::Graphics::PsviGold {
 
@@ -52,6 +58,30 @@ uint64_t EnvNumber(const char* name, uint64_t fallback) {
 
 double NowS() {
 	return static_cast<double>(Common::SteadyNs()) / 1e9;
+}
+
+// VmRSS / VmHWM of this process in KiB (Linux; 0 elsewhere): the gpu-state dump reports them.
+uint64_t StatusKiB(const char* field) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	FILE* file = std::fopen("/proc/self/status", "rb");
+	if (file == nullptr) return 0;
+	char     line[256];
+	uint64_t value = 0;
+	while (std::fgets(line, sizeof(line), file) != nullptr) {
+		if (std::strncmp(line, field, std::strlen(field)) == 0) {
+			value = std::strtoull(line + std::strlen(field), nullptr, 10);
+			break;
+		}
+	}
+	std::fclose(file);
+	return value;
+#else
+	static_cast<void>(field);
+	return 0;
+#endif
+}
+uint64_t RssKiB() {
+	return StatusKiB("VmRSS:");
 }
 
 std::string Hex(uint64_t value) {
@@ -110,11 +140,19 @@ const char* ComputeLayout(const Image& image, uint32_t level, uint32_t base_laye
 	return "";
 }
 
-// A blob (NOTES.md 1.5) of `raw` bytes, compressed in parallel chunks.
-std::vector<uint8_t> PackBlob(const uint8_t* data, uint64_t raw) {
+// A blob (NOTES.md 1.5) of `raw` bytes, compressed in parallel chunks (or on this thread only:
+// the bytes are the same either way).
+std::vector<uint8_t> PackBlob(const uint8_t* data, uint64_t raw, bool parallel = true) {
 	const uint64_t                    chunks = (raw + BlobChunk - 1) / BlobChunk;
 	std::vector<std::vector<uint8_t>> packed(chunks);
-	Common::ParallelFor(chunks, [&](size_t index) {
+	const auto                        each = [&](auto&& job) {
+		if (parallel) {
+			Common::ParallelFor(chunks, job);
+		} else {
+			for (uint64_t index = 0; index < chunks; index++) job(index);
+		}
+	};
+	each([&](size_t index) {
 		const uint64_t offset = index * BlobChunk;
 		const uint64_t size   = std::min(BlobChunk, raw - offset);
 		auto&          out    = packed[index];
@@ -222,6 +260,85 @@ void ReadBack(RenderContext& renderer, std::vector<Request>& requests, Sink&& si
 				if (request.result->status != "ok") continue;
 				sink(request, download.mapped + request.buffer_offset);
 			}
+		}
+		first = last;
+	}
+}
+
+// The gpu-state dump's readback: batches of at most StateBatchMax bytes (one synchronous wait
+// each, as ReadBack), whose ranges are hashed and compressed in parallel and then written in
+// request order. Memory stays bounded by about two batches (the download and the packed blobs),
+// and the written file's pages are handed to the disk and dropped from the page cache as it goes.
+constexpr uint64_t StateBatchMax = uint64_t {256} << 20u;
+
+void ReleaseWritten(BlobFile& data) {
+	if (data.file == nullptr) return;
+	std::fflush(data.file);
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	const int fd = fileno(data.file);
+	fdatasync(fd);
+	posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+}
+
+template <typename Done>
+void ReadBackStreamed(RenderContext& renderer, std::vector<Request>& requests, BlobFile& data, Done&& done) {
+	constexpr uint64_t Large = uint64_t {16} << 20u; // packed with PackBlob's own parallel chunks
+	size_t             first = 0;
+	std::vector<std::vector<uint8_t>> blobs;
+	while (first < requests.size()) {
+		uint64_t total = 0;
+		size_t   last  = first;
+		for (; last < requests.size(); last++) {
+			auto& request = requests[last];
+			if (request.result->status != "ok") continue;
+			const auto bytes = request.result->layout.raw_bytes;
+			if (total != 0 && total + bytes > StateBatchMax) break;
+			request.buffer_offset = total;
+			total += (bytes + 15) & ~uint64_t {15};
+		}
+		if (total != 0) {
+			auto download = renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Download).MapDownload(total, 16);
+			for (size_t i = first; i < last; i++) {
+				auto& request = requests[i];
+				if (request.result->status != "ok") continue;
+				const auto&         layout = request.result->layout;
+				vk::BufferImageCopy copy {};
+				copy.bufferOffset      = download.offset + request.buffer_offset;
+				copy.imageSubresource  = vk::ImageSubresourceLayers {request.aspect, request.level, request.base_layer, layout.layers};
+				copy.imageExtent       = vk::Extent3D {layout.width, layout.height, layout.depth};
+				request.image->Download(std::span(&copy, 1), download.buffer->Handle(), copy.bufferOffset, layout.raw_bytes);
+			}
+			renderer.GetCommandScheduler().Finish();
+			download.buffer->Invalidate(download.offset, total);
+			blobs.assign(last - first, {});
+			const auto pack = [&](size_t i) {
+				auto& request = requests[first + i];
+				auto& r       = *request.result;
+				if (r.status != "ok") return;
+				const auto* bytes = download.mapped + request.buffer_offset;
+				r.hash            = XXH3_64bits(bytes, r.layout.raw_bytes);
+				blobs[i]          = PackBlob(bytes, r.layout.raw_bytes, r.layout.raw_bytes >= Large);
+			};
+			Common::ParallelFor(last - first, [&](size_t i) {
+				if (requests[first + i].result->layout.raw_bytes < Large) pack(i);
+			});
+			for (size_t i = 0; i < last - first; i++) {
+				if (requests[first + i].result->layout.raw_bytes >= Large) pack(i);
+			}
+			for (size_t i = first; i < last; i++) {
+				auto& r = *requests[i].result;
+				if (r.status != "ok") continue;
+				r.offset = data.Write(blobs[i - first]);
+				if (r.offset == UINT64_MAX) {
+					r.status = "write_failed";
+					continue;
+				}
+				r.packed = blobs[i - first].size();
+				done(r);
+			}
+			blobs.clear();
+			ReleaseWritten(data);
 		}
 		first = last;
 	}
@@ -588,59 +705,76 @@ void WriteGpuState(State& g) {
 	}
 	uint64_t images = 0, selected_images = 0, subresources = 0, raw = 0, packed = 0, skipped = 0;
 	std::map<std::string, uint64_t> skipped_by;
+	// Per image: its subresources' results, read in batches across images (ReadBackStreamed)
+	// before the index lines are written in the cache's order.
+	struct Entry {
+		ImageId                                                    id {};
+		uint64_t                                                   serial = 0;
+		Image*                                                     image  = nullptr;
+		bool                                                       selected = false;
+		std::vector<std::pair<vk::ImageAspectFlagBits, uint32_t>> subs; // aspect, level
+		std::vector<Result>                                        results;
+	};
+	std::vector<std::unique_ptr<Entry>> entries;
+	const uint64_t                      rss_before = RssKiB();
+	uint64_t                            rss_max    = rss_before;
 	{
 		Common::LockGuard lock(renderer->GetMutex());
 		auto&             cache = renderer->GetTextureCache();
+		std::vector<Request> requests;
 		for (const auto& [id, serial]: cache.GoldImages()) {
 			auto* image = cache.GoldImage(id, serial);
 			if (image == nullptr) continue;
 			images++;
-			const auto& info      = image->info;
-			const bool  gpu       = image->IsGpuModified();
-			const bool  target    = image->usage.render_target;
-			const bool  selected  = mode == "all" || (mode != "0" && (gpu || target));
-			const char* reason    = mode == "all" ? "all" : gpu ? "gpu_modified" : target ? "render_target" : "none";
-			std::vector<Result>  results;
-			std::vector<Request> requests;
-			std::vector<std::pair<vk::ImageAspectFlagBits, uint32_t>> subs; // aspect, level
-			if (selected) {
-				selected_images++;
-				const auto aspects = ImageAspectMask(image->backing.format);
-				for (const auto aspect: {vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
-				                         vk::ImageAspectFlagBits::eStencil}) {
-					if (!(aspects & aspect)) continue;
-					for (uint32_t level = 0; level < std::max(1u, image->backing.mip_levels); level++) {
-						subs.emplace_back(aspect, level);
-					}
+			auto& entry  = *entries.emplace_back(std::make_unique<Entry>());
+			entry.id     = id;
+			entry.serial = serial;
+			entry.image  = image;
+			const bool gpu    = image->IsGpuModified();
+			const bool target = image->usage.render_target;
+			entry.selected    = mode == "all" || (mode != "0" && (gpu || target));
+			if (!entry.selected) continue;
+			selected_images++;
+			const auto aspects = ImageAspectMask(image->backing.format);
+			for (const auto aspect: {vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
+			                         vk::ImageAspectFlagBits::eStencil}) {
+				if (!(aspects & aspect)) continue;
+				for (uint32_t level = 0; level < std::max(1u, image->backing.mip_levels); level++) {
+					entry.subs.emplace_back(aspect, level);
 				}
-				results.resize(subs.size());
-				for (size_t i = 0; i < subs.size(); i++) {
-					auto& r = results[i];
-					if (const char* why = ComputeLayout(*image, subs[i].second, 0, std::max(1u, image->backing.layers),
-					                                    subs[i].first, r.layout);
-					    *why != '\0') {
-						r.status = why;
-						skipped++;
-						skipped_by[why]++;
-						continue;
-					}
-					requests.push_back({image, subs[i].second, 0, r.layout.layers, subs[i].first, &r});
-				}
-				ReadBack(*renderer, requests, [&](const Request& request, const uint8_t* bytes) {
-					auto& r  = *request.result;
-					r.hash   = XXH3_64bits(bytes, r.layout.raw_bytes);
-					const auto blob = PackBlob(bytes, r.layout.raw_bytes);
-					r.offset = data.Write(blob);
-					if (r.offset == UINT64_MAX) {
-						r.status = "write_failed";
-						return;
-					}
-					r.packed = blob.size();
-					subresources++;
-					raw += r.layout.raw_bytes;
-					packed += r.packed;
-				});
 			}
+			entry.results.resize(entry.subs.size());
+			for (size_t i = 0; i < entry.subs.size(); i++) {
+				auto& r = entry.results[i];
+				if (const char* why = ComputeLayout(*image, entry.subs[i].second, 0, std::max(1u, image->backing.layers),
+				                                    entry.subs[i].first, r.layout);
+				    *why != '\0') {
+					r.status = why;
+					skipped++;
+					skipped_by[why]++;
+					continue;
+				}
+				requests.push_back({image, entry.subs[i].second, 0, r.layout.layers, entry.subs[i].first, &r});
+			}
+		}
+		ReadBackStreamed(*renderer, requests, data, [&](const Result& r) {
+			if ((subresources & 255u) == 0) rss_max = std::max(rss_max, RssKiB());
+			subresources++;
+			raw += r.layout.raw_bytes;
+			packed += r.packed;
+		});
+		for (const auto& entry_ptr: entries) {
+			const auto& entry    = *entry_ptr;
+			const auto  id       = entry.id;
+			const auto  serial   = entry.serial;
+			auto*       image    = entry.image;
+			const auto& subs     = entry.subs;
+			const auto& results  = entry.results;
+			const bool  selected = entry.selected;
+			const auto& info   = image->info;
+			const bool  gpu    = image->IsGpuModified();
+			const bool  target = image->usage.render_target;
+			const char* reason = mode == "all" ? "all" : gpu ? "gpu_modified" : target ? "render_target" : "none";
 			const auto& b    = image->backing;
 			std::string line = fmt::format(
 			    "{{\"id\":{},\"serial\":{},\"selected\":{},\"reason\":\"{}\",\"flags\":{{\"gpu_modified\":{},"
@@ -703,9 +837,12 @@ void WriteGpuState(State& g) {
 		std::fclose(file);
 	}
 	std::printf("[psvi-gold] gpu-state: %" PRIu64 " of %" PRIu64 " cached images, %" PRIu64
-	            " subresources, %.1f MiB raw, %.1f MiB written, %" PRIu64 " subresources skipped, %.1f s\n",
+	            " subresources, %.1f MiB raw, %.1f MiB written, %" PRIu64 " subresources skipped, %.1f s; "
+	            "process RSS %.0f MiB before, at most %.0f MiB during (sampled), %.0f MiB after\n",
 	            selected_images, images, subresources, static_cast<double>(raw) / (1u << 20u),
-	            static_cast<double>(packed) / (1u << 20u), skipped, NowS() - started);
+	            static_cast<double>(packed) / (1u << 20u), skipped, NowS() - started,
+	            static_cast<double>(rss_before) / 1024.0, static_cast<double>(rss_max) / 1024.0,
+	            static_cast<double>(RssKiB()) / 1024.0);
 	std::fflush(stdout);
 }
 
