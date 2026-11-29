@@ -139,6 +139,16 @@ void TestFlushThrottle() {
 	Check(!throttle.Take(3, 1500), "too soon again");
 	Check(!throttle.Take(4, 5000), "another submission sent the work");
 	Check(!throttle.Requested(), "dropped request");
+	FlushThrottle coalesced;
+	coalesced.SetInterval(8000);
+	coalesced.Request();
+	Check(coalesced.Take(1, 0), "first submission is immediate");
+	coalesced.Request();
+	Check(!coalesced.Take(2, 7999), "speculation is deferred within the coalescing interval");
+	Check(coalesced.Take(2, 8000), "speculation resumes after the interval");
+	coalesced.Request();
+	Check(!coalesced.Take(3, 8100), "another request is deferred");
+	Check(!coalesced.Take(4, 16000), "required submission supersedes the request");
 }
 
 void TestMirrorIndex() {

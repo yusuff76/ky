@@ -262,22 +262,33 @@ bool BufferCache::ReadBackInPlace(Buffer& buffer, uint64_t vaddr, uint64_t size)
 	const auto write_tick  = std::max(buffer.readback_write_tick, needed);
 	const bool unsubmitted = HasUnsubmittedWrite(vaddr, size) || m_address_writes_pending ||
 	                         m_address_write_tick == current_tick || write_tick >= current_tick;
-	if (!ReadbackBatch::CanReadInPlace({.enabled           = m_inplace_readback,
-	                                    .host_readable     = buffer.IsHostReadable(),
-	                                    .dirty_bytes       = dirty,
-	                                    .unsubmitted_write = unsubmitted,
-	                                    .write_tick        = write_tick,
-	                                    .current_tick      = current_tick})) {
+	const ReadbackBatch::InPlaceReadbackInput input {
+	    .enabled = m_inplace_readback, .host_readable = buffer.IsHostReadable(),
+	    .dirty_bytes = dirty, .unsubmitted_write = unsubmitted,
+	    .write_tick = write_tick, .current_tick = current_tick};
+	static const bool submit_in_place = [] {
+		const char* value = std::getenv("KYTY_INPLACE_CURRENT");
+		return value != nullptr && value[0] == '1';
+	}();
+	const bool direct = ReadbackBatch::CanReadInPlace(input);
+	const bool submit = !direct && submit_in_place &&
+	    ReadbackBatch::CanSubmitForInPlace(input, m_address_writes_pending ||
+	                                      m_pending_writes.Intersects(vaddr, size));
+	if (!direct && !submit) {
 		return false;
 	}
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::SyncReadbacks,
 	                                         Common::DebugCounters::Counter::SyncReadbackNs);
-	if (write_tick != 0 && !m_scheduler.IsFree(write_tick)) {
-		m_scheduler.Wait(write_tick);
+	// SubmitWith records the host-read barrier when in-place readback is enabled.
+	// Wait(current_tick) submits and waits for the recorded producer before touching
+	// its mapped memory. Pending writes above must still take the ordinary path.
+	const auto completion_tick = submit ? current_tick : write_tick;
+	if (submit || (completion_tick != 0 && !m_scheduler.IsFree(completion_tick))) {
+		m_scheduler.Wait(completion_tick);
 	}
 	// Earlier publications must land before this one writes the same guest bytes.
-	if (write_tick != 0) {
-		m_scheduler.WaitPriorityOperations(write_tick);
+	if (completion_tick != 0) {
+		m_scheduler.WaitPriorityOperations(completion_tick);
 	}
 	const auto buffer_address = buffer.CpuAddress();
 	bool       copied         = false;
@@ -296,6 +307,13 @@ bool BufferCache::ReadBackInPlace(Buffer& buffer, uint64_t vaddr, uint64_t size)
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copied) {
+		if (submit) {
+			static uint64_t submitted_reads = 0;
+			const auto n = ++submitted_reads;
+			if ((n & (n - 1)) == 0) {
+				std::printf("[mapped-readback] submitted producer reads=%" PRIu64 "\n", n);
+			}
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, dirty);
 		Common::PerfSummary::Add(Common::PerfSummary::Counter::BufferReadbacks);
 	}
@@ -819,6 +837,13 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		m_batch_readback_env = value[0] != '0';
 	}
 	m_batch_readback = m_batch_readback_env;
+	// Coalesce speculative hot-writer/mirror submissions. Required readbacks, fences,
+	// ordinary submissions and explicit learned-producer submits are unchanged.
+	if (const char* value = std::getenv("KYTY_READBACK_COALESCE_US"); value != nullptr) {
+		const auto interval = std::clamp<int64_t>(std::strtoll(value, nullptr, 10), 1000, 20000);
+		m_flush_throttle.SetInterval(interval);
+		std::printf("[readback] speculative submission interval=%" PRId64 " us\n", interval);
+	}
 	if (const char* value = std::getenv("KYTY_BATCH_READBACK_PREFETCH"); value != nullptr) {
 		m_batch_prefetch = std::strtoull(value, nullptr, 10) * 1024;
 	}

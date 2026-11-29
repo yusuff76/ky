@@ -164,6 +164,12 @@ class FlushThrottle {
 public:
 	explicit FlushThrottle(int64_t interval_us = 1000) noexcept: m_interval_us(interval_us) {}
 
+	// Only speculative submissions use this interval. A demand readback or a normal
+	// submission never waits for the interval to expire.
+	void SetInterval(int64_t interval_us) noexcept {
+		m_interval_us = std::clamp<int64_t>(interval_us, 1000, 20000);
+	}
+
 	void               Request() noexcept { m_requested = true; }
 	void               Cancel() noexcept {
 		m_requested     = false;
